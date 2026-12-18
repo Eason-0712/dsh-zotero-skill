@@ -1,4 +1,4 @@
-"""Comprehensive tests for v0.6.0 bug fixes, optimizations, and ResearchPilot integrations."""
+"""Comprehensive tests for v0.6.0 bug fixes, optimizations, and scholarly writing tools."""
 
 from __future__ import annotations
 

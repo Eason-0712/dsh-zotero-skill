@@ -1,4 +1,4 @@
-"""Zero-dependency OOXML (.docx) writer and validator adapted from ResearchPilot."""
+"""Zero-dependency OOXML (.docx) writer and validator."""
 
 from __future__ import annotations
 

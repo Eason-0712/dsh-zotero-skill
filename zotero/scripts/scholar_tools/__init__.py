@@ -1,4 +1,4 @@
-"""Pure-stdlib scholarly utilities adapted from ResearchPilot (CNKI/Wanfang/VIP, GB/T 7714, DOCX, citation verify)."""
+"""Pure-stdlib scholarly utilities (CNKI/Wanfang/VIP, GB/T 7714, DOCX, citation verify)."""
 
 from .cite_verify import extract_dois, verify_draft_citations, verify_markdown
 from .cn_export import (
