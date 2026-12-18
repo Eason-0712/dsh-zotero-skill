@@ -310,7 +310,7 @@ python zotero/scripts/zotero.py daily-schedule --remove
 
 ```bash
 python -m unittest discover -s tests -v   # Python 侧
-node --test test/*.test.mjs               # 插件 provider
+node --test                               # 插件 provider
 ```
 
 测试用临时文件和模拟 API，不读写真实文献库。GitHub Actions 会在 Ubuntu / Windows 与 Python 3.10 / 3.13 上跑 Python 测试，并在 Node 20 / 22 上跑 provider 测试。

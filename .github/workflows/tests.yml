@@ -44,4 +44,4 @@ jobs:
           node --check lib/index.js
           node --check lib/reader-runner.js
           node --check zotero/scripts/reader-runner.mjs
-          node --test test/*.test.mjs
+          node --test
