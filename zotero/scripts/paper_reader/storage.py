@@ -1,4 +1,5 @@
 """Atomic local preferences and immutable, content-addressed reading results."""
+import ctypes
 import hashlib
 import json
 import os
@@ -18,7 +19,7 @@ CHOICES = {
     "annotation": {"concise", "detailed"}, "priority": {"card", "notes", "translation"},
     "execution": {"economy", "parallel"},
 }
-OUTPUTS = {"notes", "translation", "annotated-pdf", "bilingual-pdf", "bilingual-markdown", "zotero-note"}
+OUTPUTS = {"notes", "translation", "annotated-pdf", "bilingual-pdf", "bilingual-markdown", "zotero-note", "docx"}
 
 
 def root():
@@ -65,15 +66,52 @@ def write(path, value):
             os.unlink(temp)
 
 
+def _pid_alive(pid):
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return ctypes.windll.kernel32.GetLastError() == 5
+        try:
+            code = ctypes.c_ulong()
+            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value == STILL_ACTIVE
+            return True
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 @contextmanager
 def lock(directory):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / ".reader.lock"
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        raise ValueError(f"Reader job is busy: {path}. If a process crashed, remove this lock after checking it stopped.")
+    for attempt in range(2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            break
+        except FileExistsError:
+            if attempt == 0:
+                try:
+                    raw = path.read_text(encoding="ascii", errors="ignore").strip()
+                    if raw.isdigit() and not _pid_alive(int(raw)):
+                        path.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    pass
+            raise ValueError(f"Reader job is busy: {path}. If a process crashed, remove this lock after checking it stopped.")
     try:
         os.write(fd, str(os.getpid()).encode("ascii"))
         os.close(fd)

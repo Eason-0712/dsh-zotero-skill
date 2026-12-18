@@ -61,6 +61,7 @@ def register(subcommands, api):
     answer.add_argument("--context", required=True)
     answer.add_argument("--input", required=True)
     answer.add_argument("--out", required=True)
+    answer.add_argument("--docx", action="store_true", help="Also write a .docx next to --out")
     answer.set_defaults(func=lambda args: dispatch("answer", args, api))
 
     corpus = subcommands.add_parser("review", help="Reuse accepted paper evidence for comparison and gap-directed search")
@@ -74,6 +75,7 @@ def register(subcommands, api):
     render_review.add_argument("--corpus", required=True)
     render_review.add_argument("--input", required=True)
     render_review.add_argument("--out", required=True)
+    render_review.add_argument("--docx", action="store_true", help="Also export a .docx next to --out")
     render_review.set_defaults(func=lambda args: dispatch("review-render", args, api))
     search = actions.add_parser("search")
     search.add_argument("--queries", nargs="+", required=True)
@@ -99,6 +101,7 @@ def register(subcommands, api):
     table_render.add_argument("--context", required=True)
     table_render.add_argument("--input", required=True)
     table_render.add_argument("--out", required=True, help="Output filename prefix for Markdown, CSV and evidence JSON")
+    table_render.add_argument("--docx", action="store_true", help="Also export a .docx file")
     table_render.set_defaults(func=lambda args: dispatch("matrix-render", args, api))
     bridge = subcommands.add_parser("bridge", help="Package the small companion for one-time installation in Zotero")
     bridge.add_argument("--out", required=True)
@@ -172,7 +175,7 @@ def run(action, args, api):
     if action == "ask":
         return evidence.prepare_question(args.jobs, args.question, args.out, query=args.query, profile_name=args.profile, max_chars=args.max_chars)
     if action == "answer":
-        return evidence.answer(s.read(args.context), s.read(args.input), args.out)
+        return evidence.answer(s.read(args.context), s.read(args.input), args.out, docx=bool(getattr(args, "docx", False)))
     if action == "export":
         return jobs.export(args.job, args.out, partial=args.partial)
     if action == "publish":
@@ -194,6 +197,10 @@ def run(action, args, api):
             for row in result["supplement"]["recommendations"]:
                 stream.write(f"- {row['title']} · {row['recommendation_reason']} · {row['evidence_level']}\n")
             stream.write("\n" + result["supplement"]["network_or_coverage_warning"] + "\n")
+        if getattr(args, "docx", False):
+            from scholar_tools.docx_writer import write_docx
+            docx_path = write_docx(Path(args.out).read_text(encoding="utf-8"), Path(args.out).expanduser().resolve().with_suffix(".docx"))
+            result["docx"] = str(docx_path)
         return result
     if action == "review-search":
         if not 1 <= args.limit <= 100:
@@ -212,7 +219,7 @@ def run(action, args, api):
     if action == "matrix-prepare":
         return matrix.prepare(args.jobs, args.profile, args.columns, args.out)
     if action == "matrix-render":
-        return matrix.render(s.read(args.context), s.read(args.input), args.out)
+        return matrix.render(s.read(args.context), s.read(args.input), args.out, docx=bool(getattr(args, "docx", False)))
     if action == "bridge":
         directory = Path(__file__).resolve().parents[2] / "bridge"
         target = Path(args.out).expanduser().resolve()

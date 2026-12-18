@@ -70,7 +70,7 @@ node lib/reader-runner.js read publish read-JOBID --yes
 ### 既有文献工作流
 
 - **找文献**：从 OpenAlex 按主题检索，按期刊影响力、引用速度、相关度、新鲜度排序，并与本地库去重；`--source crossref` 可换用 Crossref 元数据。
-- **中文文献**：知网没有公开检索 API，所以技能生成检索链接、解析你从知网导出的 RefWorks / EndNote 文件再入库，中文条目保留卷期页、关键词与 `language=zh`，BibTeX 键仍是纯 ASCII。
+- **中文文献**：知网/万方/维普没有公开检索 API，技能生成检索链接、解析官方导出的 RefWorks / EndNote / NoteExpress / RIS 文件（自动兼容 UTF-8 与 GB18030/GBK 编码）再入库，中文条目保留卷期页、关键词与 `language=zh`，BibTeX 键仍是纯 ASCII 且支持超过 26 篇的唯一后缀。
 - **追前沿**：把常读方向存成 watch，每次只拉「上次运行以来」的新论文，不重复推送。
 - **筛核心论文**：把候选或库内条目分成 核心 / 重要 / 参考 三档，输出可复制的短名单。
 - **管理文献**：批量打标签、归集到分类、按 DOI / 标题查重并清理副本。
@@ -78,8 +78,8 @@ node lib/reader-runner.js read publish read-JOBID --yes
 - **分类整理**：按你想要的维度（论文类型 / 方法 / 数据集 / 年份 / 期刊 / 主题 / 项目）在 Zotero 里直接建文件夹并归入条目，也可以只生成 `auto:method:*` / `auto:dataset:*` 标签计划，预览后写入。
 - **提炼脉络**：统计年份、期刊、方法、数据集及共现，直接产出综述可用的表格。
 - **发现空白**：按项目分组找「方法 × 数据集」从未交叉的组合、停更标签与标注缺失。
-- **检索与引用**：按关键词搜索条目，返回题名、作者、年份、item key 与 BibTeX key；在草稿唯一标记处插入 `\cite{key}` 或 `[@key]` 并同步 `.bib`。
-- **每日收录**：按主题每天从 OpenAlex 抓新论文，去重排序后自动导入指定分类，数量 / 开关 / 时间都由你决定。
+- **检索、国标引用、核验与 Word 导出**：按关键词搜索条目，支持 `--style gbt7714` 输出 GB/T 7714-2015 引文；在草稿唯一标记处插入 `\cite{key}` 或 `[@key]` 并同步 `.bib`；新增 `verify-citations` 检查草稿编号、BibTeX 键一致性与 Crossref DOI 真实性；支持 `export-docx` 及 `--docx` 纯标准库导出校验通过的 `.docx`。
+- **每日收录**：按主题每天从 OpenAlex 抓新论文（支持 `OPENALEX_API_KEY`），去重排序后自动导入指定分类，支持 Windows / macOS / Linux 定时任务。
 - **不碰数据库**：只走 Zotero 官方本地 API，不直接读写 `zotero.sqlite`；改库前先 `--dry-run`，写入需要你在 Zotero 弹窗里点一次「Always Allow」。
 
 ## 安装
@@ -258,8 +258,10 @@ python zotero/scripts/zotero.py daily-schedule --remove
 | `search <query>` | 关键词检索，`--with-bibtex-keys` 附带引用键 |
 | `export-bibtex` | 导出 BibTeX（`--item-key` 单篇，`--out` 写文件） |
 | `sync-bib` | 导出整库到 `references.bib` |
-| `citations` | 按样式渲染引用文本（如 `--style apa`） |
+| `citations` | 按样式渲染引用文本（支持 Zotero 样式或内置 `--style gbt7714`） |
 | `cite` | 在草稿标记处插入引用并同步 `.bib` |
+| `verify-citations` | 核验草稿编号/引用键、本地库一致性与 Crossref DOI 真实性（`--online`） |
+| `export-docx` | 将 Markdown 报告或译文导出为纯标准库校验通过的 `.docx` |
 | `children` / `fulltext` / `file-url` | 附件、全文、文件路径 |
 | `selected-target` | 查看 Connector 当前选中的库/集合 |
 | `import-bibtex` / `import-ris` | 经 Connector 导入（需 `--yes`） |
@@ -283,7 +285,7 @@ python zotero/scripts/zotero.py daily-schedule --remove
 │   ├── references/
 │   │   ├── deepseek-harness.md      # 安装、连接排查、环境变量
 │   │   └── local-api-routes.md      # 本地 API 与 Connector 路由
-│   └── scripts/                    # zotero.py 基础 CLI；paper_reader/ 全文工作流
+│   └── scripts/                    # zotero.py 基础 CLI；scholar_tools/ 中文导入/国标/DOCX/核验；paper_reader/ 全文工作流
 ├── test/provider.test.mjs           # provider 的 Node 测试
 ├── tests/test_zotero.py             # 模拟 API 的 Python 单元测试
 ├── tests/test_literature.py         # 术语抽取、分类计划、脉络、查重、空组合

@@ -321,7 +321,7 @@ def validate(record, manifest, document):
             quote = ref.get("quote")
             if not isinstance(quote, str) or len(pdf.norm(quote)) < 12:
                 raise ValueError("Provide a substantial exact source quote (at least 12 characters)")
-            if pdf.norm(quote) not in pdf.norm(blocks[ref["block_id"]]["text"]):
+            if not pdf.quote_in_block(blocks[ref["block_id"]], quote):
                 raise ValueError(f"Quote not found in {ref['block_id']}")
             pdf.quote_boxes(blocks[ref["block_id"]], quote)
     for category, reason in missing.items():
@@ -383,7 +383,7 @@ def inspect(job_id):
     needs_translation = bool(outputs & {"translation", "bilingual-pdf", "bilingual-markdown"})
     untranslated = [b["id"] for b in document["blocks"] if b["translate"] and b["id"] not in translations] if needs_translation else []
     categories = set(CATEGORIES) if manifest["settings"]["mode"] == "deep" else {"overview", "method", "experiment", "contribution", "limitation"}
-    absent = sorted(categories - {c["category"] for c in claims} - set(missing)) if outputs & {"notes", "zotero-note", "annotated-pdf"} else []
+    absent = sorted(categories - {c["category"] for c in claims} - set(missing)) if outputs & {"notes", "zotero-note", "annotated-pdf", "docx"} else []
     unreadable = [p["number"] for p in document["pages"] if not p["readable"]]
     issues = quality.audit(document, translations, manifest["profile"])
     return {"id": job_id, "revision": result_revision(directory), "translations": len(translations), "claims": len(claims),
@@ -463,9 +463,13 @@ def export(job_id, output_root, *, partial=False):
         counter += 1
     target.mkdir()
     files = []
+    notes_text = None
+    translation_text = None
+    bilingual_text = None
     if outputs & {"notes", "zotero-note"}:
+        notes_text = markdown(manifest, document, claims, missing)
         path = target / ("notes.partial.md" if partial else "notes.md")
-        path.write_text(markdown(manifest, document, claims, missing), encoding="utf-8")
+        path.write_text(notes_text, encoding="utf-8")
         files.append(str(path))
     if outputs & {"translation", "bilingual-pdf"}:
         lines = ["# 全文译文" + ("（未完成）" if not state["ready"] else ""), ""]
@@ -475,8 +479,9 @@ def export(job_id, output_root, *, partial=False):
                 lines += [f"<!-- {block['id']} · 原文第 {block['page']} 页 -->", text, ""]
             elif block["translate"]:
                 lines += [f"**尚未翻译：{block['id']}**", ""]
+        translation_text = "\n".join(lines)
         path = target / ("translation.partial.md" if partial else "translation.md")
-        path.write_text("\n".join(lines), encoding="utf-8")
+        path.write_text(translation_text, encoding="utf-8")
         files.append(str(path))
     if "bilingual-markdown" in outputs:
         lines = ["# 逐段中英对照" + ("（阶段性成果）" if partial else ""), ""]
@@ -487,9 +492,19 @@ def export(job_id, output_root, *, partial=False):
                 last_page = block["page"]
             lines += [f"<!-- {block['id']} -->", "> " + escape(block["text"], quote=False), ""]
             lines += [escape(translations.get(block["id"], "**尚未翻译**" if block["translate"] else "[图表、公式或参考信息保留原文；请打开对应原页查看版式。]"), quote=False), ""]
+        bilingual_text = "\n".join(lines)
         path = target / ("bilingual.partial.md" if partial else "bilingual.md")
-        path.write_text("\n".join(lines), encoding="utf-8")
+        path.write_text(bilingual_text, encoding="utf-8")
         files.append(str(path))
+    if not partial and "docx" in outputs:
+        from scholar_tools.docx_writer import write_docx
+        if notes_text is not None or not (translation_text or bilingual_text):
+            docx_path = write_docx(notes_text if notes_text is not None else markdown(manifest, document, claims, missing), target / "notes.docx")
+            files.append(str(docx_path))
+        if translation_text is not None:
+            files.append(str(write_docx(translation_text, target / "translation.docx")))
+        if bilingual_text is not None:
+            files.append(str(write_docx(bilingual_text, target / "bilingual.docx")))
     if not partial and outputs & {"annotated-pdf", "bilingual-pdf"}:
         pdf.dependencies()
         if "annotated-pdf" in outputs:
@@ -531,7 +546,7 @@ def outline(job_id):
     if not entries:
         document = s.read(manifest["document"])
         for block in document["blocks"]:
-            if len(block["text"]) < 100 and re.match(r"^(?:\d+(?:\.\d+)*[ .]+)?(?:abstract|introduction|background|related work|methods?|results?|experiments?|discussion|conclusions?|references|appendix)\b", block["text"], re.I):
+            if len(block["text"]) < 100 and pdf.SECTION_HEADING_RE.match(block["text"]):
                 entries.append({"title": block["text"], "level": 1, "page": block["page"],
                                 "url": source_link(manifest, block["page"]), "kind": "heuristic_heading"})
     return {"outline": entries, "coverage": "PDF bookmarks when present, otherwise explicitly labelled heuristic headings"}
@@ -547,21 +562,13 @@ def publish_note(api, job_id):
     _, claims, missing = aggregate(directory)
     text = markdown(manifest, document, claims, missing)
     # Escape model text. Only tool-created, validated Zotero links become HTML links.
-    html = []
-    for line in text.splitlines():
-        safe = zotero_link_html(line)
-        if line.startswith("#"):
-            level = min(3, len(line) - len(line.lstrip("#")))
-            safe = f"<h{level}>" + safe.lstrip("# ") + f"</h{level}>"
-        else:
-            safe = "<p>" + safe + "</p>"
-        html.append(safe)
+    note_html = markdown_to_zotero_html(text)
     receipt = directory / "published" / (s.digest({"claims": claims, "missing": missing, "note": text}) + ".json")
     with s.lock(directory):
         previous = s.read(receipt)
         if previous:
             return dict(previous, reused=True)
-        response = api.local_write(f"{manifest['api_prefix']}/items", [{"itemType": "note", "parentItem": manifest["item_key"], "note": "\n".join(html)}], method="POST")
+        response = api.local_write(f"{manifest['api_prefix']}/items", [{"itemType": "note", "parentItem": manifest["item_key"], "note": note_html}], method="POST")
         api.require_ok(response, "Create reading note")
         key = api.created_key(api.parse_body(response))
         if not key:
@@ -569,6 +576,66 @@ def publish_note(api, job_id):
         result = {"note_key": key, "parent_item": manifest["item_key"], "source_hash": manifest["source_hash"]}
         s.write(receipt, result)
         return result
+
+
+def _inline_note_html(line):
+    pattern = r"\[([^\]]+)\]\((zotero://open-pdf/(?:library|groups/\d+)/items/[A-Z0-9]{8}\?page=\d+(?:&annotation=[A-Z0-9]{8})?)\)"
+    parts, offset = [], 0
+    for match in re.finditer(pattern, line):
+        parts.append(_escape_with_bold(line[offset:match.start()]))
+        parts.append('<a href="' + escape(match[2], quote=True) + '">' + escape(match[1]) + '</a>')
+        offset = match.end()
+    parts.append(_escape_with_bold(line[offset:]))
+    return "".join(parts)
+
+
+def _escape_with_bold(text):
+    parts, offset = [], 0
+    for match in re.finditer(r"\*\*([^*\n]+?)\*\*", text):
+        parts.append(escape(text[offset:match.start()]))
+        parts.append("<strong>" + escape(match[1]) + "</strong>")
+        offset = match.end()
+    parts.append(escape(text[offset:]))
+    return "".join(parts)
+
+
+def markdown_to_zotero_html(text):
+    html, quotes, bullets = [], [], []
+
+    def flush_quotes():
+        if quotes:
+            html.append("<blockquote>" + "".join(f"<p>{q}</p>" for q in quotes) + "</blockquote>")
+            quotes.clear()
+
+    def flush_bullets():
+        if bullets:
+            html.append("<ul>" + "".join(f"<li>{b}</li>" for b in bullets) + "</ul>")
+            bullets.clear()
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            flush_quotes()
+            flush_bullets()
+            continue
+        if line.startswith("#"):
+            flush_quotes()
+            flush_bullets()
+            level = min(3, len(line) - len(line.lstrip("#")))
+            html.append(f"<h{level}>{_inline_note_html(line.lstrip('# '))}</h{level}>")
+        elif line.lstrip().startswith(">"):
+            flush_bullets()
+            quotes.append(_inline_note_html(line.lstrip()[1:].lstrip()))
+        elif line.lstrip().startswith("- "):
+            flush_quotes()
+            bullets.append(_inline_note_html(line.lstrip()[2:]))
+        else:
+            flush_quotes()
+            flush_bullets()
+            html.append(f"<p>{_inline_note_html(line)}</p>")
+    flush_quotes()
+    flush_bullets()
+    return "\n".join(html)
 
 
 def zotero_link_html(line):

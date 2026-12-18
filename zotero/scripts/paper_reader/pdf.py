@@ -51,11 +51,11 @@ def font_file():
 
 def font_name():
     """Embed a CJK font so bilingual PDF output is portable."""
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.ttfonts import TTFont
     path = font_file()
     if path is None:
         component("font")
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
     name = "DSHReaderCJK"
     if name not in pdfmetrics.getRegisteredFontNames():
         pdfmetrics.registerFont(TTFont(name, str(path)))
@@ -72,9 +72,52 @@ def dependencies():
         component()
 
 
+SECTION_HEADING_RE = re.compile(
+    r"^(?:(?:[IVXLC]+|\d+(?:\.\d+)*)[.、\s]+)?(?:"
+    r"abstract|introduction|background|related works?|preliminar(?:y|ies)|"
+    r"(?:proposed )?(?:methods?|methodology|approach|framework)|"
+    r"materials and methods|experiments?(?: and results)?|experimental (?:setup|results)|"
+    r"evaluation|ablation(?: study)?|results?(?: and discussion)?|discussion|"
+    r"limitations?|conclusions?(?: and future work)?|acknowledg(?:e?ments?)?|"
+    r"references|bibliography|appendi(?:x|ces)|supplementary"
+    r")\b|"
+    r"^(?:[一二三四五六七八九十\d]+[.、\s]+)?(?:摘要|引言|绪论|相关工作|研究方法|方法|"
+    r"实验(?:与结果|设置|分析)?|结果(?:与分析|与讨论)?|讨论|局限性?|结论(?:与展望)?|致谢|参考文献|附录)\s*$",
+    re.I,
+)
+REFERENCES_HEADING_RE = re.compile(
+    r"^(?:(?:[IVXLC]+|\d+)[.、\s]+)?(?:references|bibliography|literature cited|参考文献)\s*$",
+    re.I,
+)
+APPENDIX_HEADING_RE = re.compile(
+    r"^(?:(?:[IVXLC]+|\d+|[A-Z])[.、\s]+)?(?:appendi(?:x|ces)|supplementary(?: material)?|附录)\b",
+    re.I,
+)
+
+
 def norm(text):
     import unicodedata
     return " ".join(unicodedata.normalize("NFKC", str(text)).replace("\u00ad", "").split())
+
+
+def _dehyphenate_norm(text):
+    return re.sub(r"([A-Za-z])-\s+([a-z])", r"\1\2", norm(text))
+
+
+def quote_in_text(text, quote):
+    needle_raw = norm(quote)
+    if needle_raw in norm(text):
+        return True
+    needle_dehy = _dehyphenate_norm(quote)
+    return bool(needle_dehy) and needle_dehy in _dehyphenate_norm(text)
+
+
+def quote_in_block(block, quote):
+    if quote_in_text(block["text"], quote):
+        return True
+    joined_dehy, _ = _word_stream(block.get("words", []), dehyphenate=True)
+    needle_dehy = _dehyphenate_norm(quote)
+    return bool(needle_dehy) and needle_dehy in joined_dehy
 
 
 def _lines(words):
@@ -171,21 +214,29 @@ def extract(path, *, ocr="auto", progress=None):
                         text = " ".join(w["text"] for w in line)
                         prev = paragraphs[-1] if paragraphs else []
                         gap = line[0]["top"] - max((w["bottom"] for w in prev), default=-100)
-                        heading = bool(re.match(r"^(?:\d+(?:\.\d+)*[ .]+)?(?:abstract|introduction|methods?|results?|discussion|conclusions?|references|appendix)\b", text, re.I))
+                        heading = bool(SECTION_HEADING_RE.match(text))
                         if not prev or gap > 8 or heading or previous_heading or len(" ".join(w["text"] for w in prev)) > 1400:
                             paragraphs.append([])
                         paragraphs[-1].extend(line)
                         previous_heading = heading
                     for paragraph in paragraphs:
                         text = " ".join(w["text"] for w in paragraph)
-                        if re.match(r"^(?:\d+[ .]+)?references\s*$", text, re.I):
+                        if REFERENCES_HEADING_RE.match(text):
                             in_references = True
-                        if re.match(r"^(?:\d+[ .]+)?appendi[xc]", text, re.I):
+                        if APPENDIX_HEADING_RE.match(text):
                             in_references = False
                         kind = "reference" if in_references else "text"
                         if re.match(r"^(?:fig(?:ure)?\.?|table)\s*\d", text, re.I):
                             kind = "caption"
-                        if re.search(r"[∑∫∂∇⊗∈≤≥]", text) and len(text) < 350:
+                        if (
+                            kind == "text"
+                            and len(text) < 220
+                            and (
+                                re.search(r"[∑∫∂∇⊗]", text)
+                                or (re.search(r"\(\d+(?:\.\d+)?\)\s*$", text) and re.search(r"[=≈≤≥∈∑∫]", text))
+                            )
+                            and len(re.findall(r"\b[a-z]{4,}\b", text)) < 8
+                        ):
                             kind = "equation"
                         block = {"id": f"p{index + 1}-b{len(page_blocks) + 1}", "page": index + 1,
                                  "text": text, "bbox": _bbox(paragraph), "kind": kind,
@@ -218,20 +269,43 @@ def extract(path, *, ocr="auto", progress=None):
     return {"pages": pages, "blocks": blocks, "warnings": warnings}
 
 
+def _word_stream(words, *, dehyphenate=False):
+    joined, offsets = "", []
+    skip_space = False
+    for idx, word in enumerate(words):
+        token = norm(word["text"])
+        if dehyphenate and token.endswith("-") and len(token) >= 2 and token[-2].isalpha() and idx + 1 < len(words):
+            nxt = words[idx + 1]
+            nxt_token = norm(nxt["text"])
+            if nxt["top"] > word["top"] + 3 and nxt_token and nxt_token[0].islower():
+                token = token[:-1]
+                start = len(joined) if skip_space else (len(joined) + (1 if joined else 0))
+                if joined and not skip_space:
+                    joined += " "
+                joined += token
+                offsets.append((start, len(joined), word))
+                skip_space = True
+                continue
+        if joined and not skip_space:
+            joined += " "
+        start = len(joined)
+        joined += token
+        offsets.append((start, len(joined), word))
+        skip_space = False
+    return joined, offsets
+
+
 def quote_boxes(block, quote):
     """Resolve a validated quote to word boxes, grouped by baseline."""
     words = block["words"]
-    joined, offsets = "", []
-    for word in words:
-        start = len(joined)
-        joined += (" " if joined else "") + norm(word["text"])
-        offsets.append((start, len(joined), word))
-    start = joined.find(norm(quote))
-    if start < 0:
-        raise ValueError(f"Quote cannot be located in {block['id']}")
-    end = start + len(norm(quote))
-    selected = [w for a, b, w in offsets if a < end and b > start]
-    return [_bbox(line) for line in _lines(selected)]
+    for dehyphenate, needle in ((False, norm(quote)), (True, _dehyphenate_norm(quote))):
+        joined, offsets = _word_stream(words, dehyphenate=dehyphenate)
+        start = joined.find(needle)
+        if start >= 0:
+            end = start + len(needle)
+            selected = [w for a, b, w in offsets if a < end and b > start]
+            return [_bbox(line) for line in _lines(selected)]
+    raise ValueError(f"Quote cannot be located in {block['id']}")
 
 
 COLORS = {"contribution": "FFE066", "method": "9AD0F5", "formula": "B4D8FC",

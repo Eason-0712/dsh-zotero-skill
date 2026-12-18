@@ -11,6 +11,10 @@ from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
 ROOT = Path(__file__).resolve().parents[1]
+HAS_PDF_DEPS = all(
+    importlib.util.find_spec(mod) is not None
+    for mod in ("pdfplumber", "pypdf", "pypdfium2", "reportlab")
+)
 sys.path.insert(0, str(ROOT / 'zotero/scripts'))
 from paper_reader import storage as s, jobs, pdf, review
 spec = importlib.util.spec_from_file_location('reader_test_zotero', ROOT / 'zotero/scripts/zotero.py')
@@ -38,6 +42,7 @@ def fixture_pdf(path, *, columns=False):
     c.save()
 
 
+@unittest.skipUnless(HAS_PDF_DEPS, 'Optional PDF packages not installed (install requirements-dev.txt)')
 class ReaderTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

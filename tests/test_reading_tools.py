@@ -13,6 +13,7 @@ import test_reader as fixture
 from paper_reader import discovery, evidence, jobs, matrix, native, pdf, quality, review, storage as s
 
 
+@unittest.skipUnless(fixture.HAS_PDF_DEPS, 'Optional PDF packages not installed (install requirements-dev.txt)')
 class ReadingToolsTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

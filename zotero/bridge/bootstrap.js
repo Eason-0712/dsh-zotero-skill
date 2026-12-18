@@ -19,8 +19,11 @@ async function startup() {
       const rows = [];
       const seen = new Set();
       for (let item of selected) {
-        // Attachments map to their parent paper; standalone PDF attachments remain usable.
-        if (!item.isRegularItem() && item.parentID) item = await Zotero.Items.getAsync(item.parentID);
+        // Annotations/attachments map up to their parent paper; standalone PDF attachments remain usable.
+        for (let hop = 0; hop < 3 && item && !item.isRegularItem() && item.parentID; hop++) {
+          item = await Zotero.Items.getAsync(item.parentID);
+        }
+        if (!item) continue;
         if (!item.isRegularItem() && !item.isFileAttachment()) continue;
         if (seen.has(item.id)) continue;
         seen.add(item.id);

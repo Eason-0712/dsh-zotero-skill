@@ -66,3 +66,26 @@ test('companion inherits authorization and releases its endpoint', async () => {
   context.shutdown();
   assert.equal(Zotero.Server.Endpoints['/api/dsh-reader/selection'], undefined);
 });
+
+test('companion climbs multi-hop parent chains from annotation to regular item', async () => {
+  class AuthorizedEndpoint {}
+  const paper = { id: 10, libraryID: 1, isRegularItem: () => true, isFileAttachment: () => false, toResponseJSON: async () => ({ key: 'PAPER10' }) };
+  const attachment = { id: 20, parentID: 10, libraryID: 1, isRegularItem: () => false, isFileAttachment: () => true };
+  const annotation = { id: 30, parentID: 20, libraryID: 1, isRegularItem: () => false, isFileAttachment: () => false };
+  const Zotero = {
+    initializationPromise: Promise.resolve(),
+    Server: { LocalAPI: { Items: AuthorizedEndpoint }, Endpoints: {} },
+    Items: { getAsync: async (id) => ({ 10: paper, 20: attachment }[id]) },
+    getActiveZoteroPane: () => ({ getSelectedItems: () => [annotation] }),
+    Libraries: { get: () => ({ libraryType: 'user' }) },
+  };
+  const context = vm.createContext({ Zotero });
+  vm.runInContext(readFileSync(new URL('../zotero/bridge/bootstrap.js', import.meta.url), 'utf8'), context);
+  await context.startup();
+  const Endpoint = Zotero.Server.Endpoints['/api/dsh-reader/selection'];
+  const response = await new Endpoint().run();
+  assert.equal(response[0], 200);
+  const rows = JSON.parse(response[2]);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].item.key, 'PAPER10');
+});

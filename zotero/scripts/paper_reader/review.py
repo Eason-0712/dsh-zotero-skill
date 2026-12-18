@@ -39,6 +39,7 @@ def render(corpus, analysis, output):
     known = {(p["job_id"], c["id"]): (p, c) for p in corpus["papers"] for c in p["claims"]}
     lines = ["# 文献比较与研究综述", "", "研究问题：" + (corpus["profile"].get("question") or "未指定"), "",
              "本报告的覆盖范围仅限列出的论文；候选空白不代表整个领域没有研究。", ""]
+    doc_cache = {}
     for key, title in [("comparisons", "跨论文比较"), ("development", "方法发展与联系"),
                        ("gaps", "候选空白与验证方向"), ("reading_order", "建议阅读顺序与理由")]:
         entries = analysis.get(key)
@@ -61,10 +62,14 @@ def render(corpus, analysis, output):
                 paper, claim = known[pair]
                 if claim["kind"] == "proposal" and entry["kind"] != "hypothesis":
                     raise ValueError("An untested single-paper proposal cannot become an established synthesis")
-                directory, manifest = jobs.load(paper["job_id"])
-                document = s.read(manifest["document"])
-                block = next(b for b in document["blocks"] if b["id"] == claim["evidence"][0]["block_id"])
-                refs.append(f"[{paper['title']} · {claim['id']}]({jobs.source_link(manifest, block['page'])})")
+                job_key = paper["job_id"]
+                if job_key not in doc_cache:
+                    _, manifest = jobs.load(job_key)
+                    document = s.read(manifest["document"])
+                    doc_cache[job_key] = (manifest, {b["id"]: b["page"] for b in document["blocks"]})
+                manifest, block_pages = doc_cache[job_key]
+                page_no = block_pages[claim["evidence"][0]["block_id"]]
+                refs.append(f"[{paper['title']} · {claim['id']}]({jobs.source_link(manifest, page_no)})")
             lines += [f"- **{'待验证假设' if entry['kind'] == 'hypothesis' else '综合分析'}**：{entry['statement']}",
                       "  依据：" + "；".join(refs), ""]
     limitations = analysis.get("limitations")

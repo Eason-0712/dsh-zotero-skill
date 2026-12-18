@@ -7,7 +7,7 @@
 推荐入口是 `node "<skill-dir>/scripts/reader-runner.mjs" <命令>`；`<skill-dir>` 是宿主加载技能返回的资源目录。包安装时也可使用 `node "<package-root>/lib/reader-runner.js" <命令>`。两个入口使用同一份实现，复制式安装也包含它。它准备私有 Python 3.12 和 PDF/OCR 组件，不调用模型 API，不读取 DSH 凭据。首次下载显示进度，成功后本地复用。若用户已有依赖，也可以直接运行 `scripts/zotero.py`。
 
 1. 先用 `reader-config` 与 `research-profile` 读取现有设置。首次任务必须展示输出选项；以后列出已保存设置，让用户修改本次选项。仅在用户希望保存时执行 `reader-config --input settings.json`。
-2. 选项包括 outputs（notes、translation、annotated-pdf、bilingual-pdf、bilingual-markdown、zotero-note）、mode（quick/deep）、depth（beginner/intermediate/research）、layout（side-by-side/stacked/alternating）、annotation（concise/detailed）、priority（card/notes/translation）、execution（economy/parallel）、max_workers（1-4）与 profile。输出 Markdown；没有 Word 生成步骤。只展示当前任务相关的选项。
+2. 选项包括 outputs（notes、translation、annotated-pdf、bilingual-pdf、bilingual-markdown、zotero-note、docx）、mode（quick/deep）、depth（beginner/intermediate/research）、layout（side-by-side/stacked/alternating）、annotation（concise/detailed）、priority（card/notes/translation）、execution（economy/parallel）、max_workers（1-4）与 profile。输出 Markdown 或纯标准库生成的 Word（`.docx`）。只展示当前任务相关的选项。
 3. 快速模式先解决读懂核心问题、方法、实验、贡献和局限；深入模式增加关键公式、实现细节、反证和可复现实验。讲解深度独立于速度模式。完整翻译的范围始终是摘要、正文和实质性附录；快速模式不能把节选冒充全文。
 4. 说明工作量：页数、字数、OCR 页数、缓存情况、所选输出。10-15 页文字型论文首分钟有有用结果、180-300 秒完成是待测目标，不是承诺。长篇/扫描件说明识别和生成的不确定耗时；有本次真实采样数据再估计，不捏造 ETA。首次组件下载时间单列。
 
@@ -39,6 +39,7 @@
 | `DSH_READER_FONT` | 指定 CJK 字体文件，避免下载 Noto Sans SC | 下载并按需嵌入；失败时回退系统字体（微软雅黑/黑体/宋体等） |
 | `ZOTERO_LOCAL_BASE_URL` | Zotero 本地 API 地址 | `http://127.0.0.1:23119` |
 | `ZOTERO_LOCAL_API_KEY` | 写操作凭据；不设则读 `~/.zotero-skill/local-key.json` | 由 `authorize` 生成 |
+| `OPENALEX_API_KEY` | OpenAlex API Key（提高额度并避免无 Key 限流） | 可在 `daily-config --openalex-key` 配置 |
 
 镜像或代理受限时先设 `DSH_READER_PYPI_INDEX` 与 `DSH_READER_PYTHON`；字体下载失败不影响文字输出，只影响嵌入字形。
 

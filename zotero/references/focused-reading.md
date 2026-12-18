@@ -76,6 +76,6 @@ review matrix prepare --jobs read-A read-B --columns "方法" "数据与划分" 
 {"fingerprint":"context指纹","rows":[{"job_id":"read-A","cells":{"方法":{"status":"reported","value":"方法的具体表述","claim_ids":["method-1"]},"数据与划分":{"status":"missing","value":"当前尚未获得足够信息","claim_ids":[]}}}]}
 ```
 
-示例只是结构，实际必须包含所有选定论文和所有列。`review matrix render --context matrix-context.json --input cells.json --out comparison` 输出 Markdown、CSV 和证据 JSON。不同数据集、协议或指标不能直接排精度；应标为不可比并解释原因。
+示例只是结构，实际必须包含所有选定论文和所有列。`review matrix render --context matrix-context.json --input cells.json --out comparison` 输出 Markdown、CSV 和证据 JSON（加 `--docx` 可同时生成 `.docx`）。不同数据集、协议或指标不能直接排精度；应标为不可比并解释原因。
 
 `review discover --jobs read-A read-B --direction both` 从已选论文出发检索参考与被引候选。歧义种子不自动挑选，网络/覆盖/数量截断明确说明。引用关系不表示支持或反驳；OpenAlex 的撤稿标记仅是需回查的完整性线索。把候选交给当前模型按使用者研究问题解释推荐理由，经选择、取得全文和精读后再进入证据矩阵。

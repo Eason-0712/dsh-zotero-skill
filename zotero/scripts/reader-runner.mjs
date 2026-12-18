@@ -122,13 +122,30 @@ function run(command, args, { filterLegacyWarnings = false, ...options } = {}) {
   });
 }
 
+function isPidDead(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return false; } catch (error) { return error.code === 'ESRCH'; }
+}
+
 async function setupLock(directory, callback) {
   mkdirSync(directory, { recursive: true });
   const lock = join(directory, '.setup-lock');
+  const ownerFile = join(lock, 'owner.json');
   const deadline = Date.now() + 600_000;
   for (;;) {
-    try { mkdirSync(lock); break; } catch (error) {
+    try {
+      mkdirSync(lock);
+      writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, at: Date.now() }));
+      break;
+    } catch (error) {
       if (error.code !== 'EEXIST') throw error;
+      try {
+        const owner = JSON.parse(readFileSync(ownerFile, 'utf8'));
+        if (isPidDead(owner?.pid) && Date.now() - Number(owner?.at || 0) > 2000) {
+          rmSync(lock, { recursive: true, force: true });
+          continue;
+        }
+      } catch { /* owner file may still be initializing */ }
       if (Date.now() > deadline) throw new Error(`Component setup is busy. If it crashed, remove ${lock} after checking no setup is running.`);
       await new Promise(done => setTimeout(done, 1000));
     }

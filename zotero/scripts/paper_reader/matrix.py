@@ -32,7 +32,7 @@ def csv_safe(value):
     return "'" + value if value.lstrip().startswith(("=", "+", "-", "@")) or value.startswith(("\t", "\r")) else value
 
 
-def render(context, result, output_prefix):
+def render(context, result, output_prefix, *, docx=False):
     evidence.verify(context)
     if not isinstance(result, dict) or result.get("fingerprint") != context["fingerprint"]:
         raise ValueError("Matrix result does not match its context")
@@ -42,13 +42,15 @@ def render(context, result, output_prefix):
         raise ValueError("Matrix must include each selected paper exactly once")
     claims = {r["job_id"]: {c["id"]: c for c in r["claims"]} for r in context["readings"]}
     header = ["论文", *context["columns"]]
-    table, sources = [], []
+    md_table, csv_table, sources = [], [], []
+    ref_cache = {}
     for row in rows:
         key = row["job_id"]
         cells = row.get("cells")
         if not isinstance(cells, dict) or set(cells) != set(context["columns"]):
             raise ValueError("Every paper needs every requested column, including explicit missing values")
-        values = [papers[key]["title"]]
+        md_values = [papers[key]["title"]]
+        csv_values = [papers[key]["title"]]
         for column in context["columns"]:
             cell = cells[column]
             if not isinstance(cell, dict) or cell.get("status") not in STATUSES or not isinstance(cell.get("value"), str) or not cell["value"].strip():
@@ -58,7 +60,7 @@ def render(context, result, output_prefix):
                 raise ValueError("Cell claim_ids must be a list of reading claim identifiers")
             if cell["status"] in {"reported", "interpretation"} and not refs:
                 raise ValueError("Reported and interpreted matrix cells require source claims")
-            links = []
+            links, pages = [], []
             for claim_id in refs:
                 claim = claims[key].get(claim_id)
                 if claim is None:
@@ -68,26 +70,36 @@ def render(context, result, output_prefix):
                 if cell["status"] == "interpretation" and claim["kind"] == "proposal":
                     raise ValueError("Untested proposals belong in a separate hypotheses section")
                 ref = dict(claim["evidence"][0], job_id=key)
-                location = evidence.reference(ref, papers)
+                location = evidence.reference(ref, papers, _cache=ref_cache)
                 links.append(f"[依据 {len(links) + 1}]({location['url']})")
+                pages.append(f"p.{location['page']}")
                 sources.append({"job_id": key, "column": column, "claim_id": claim_id,
                                 "kind": claim["kind"], "evidence": claim["evidence"]})
-            values.append(f"[{STATUS_LABELS[cell['status']]}] {cell['value']}" + (" · " + "; ".join(links) if links else ""))
-        table.append(values)
+            base_cell = f"[{STATUS_LABELS[cell['status']]}] {cell['value']}"
+            md_values.append(base_cell + (" · " + "; ".join(links) if links else ""))
+            csv_values.append(base_cell + (f" ({'; '.join(pages)})" if pages else ""))
+        md_table.append(md_values)
+        csv_table.append(csv_values)
     lines = ["# 文献证据对比表", "", "不同数据集、划分和指标不可直接排名；缺失信息与不可比结果分别标记。", "",
              "| " + " | ".join(evidence.md(c) for c in header) + " |", "| " + " | ".join("---" for _ in header) + " |"]
     # Preserve generated source links; model text and pipe characters are escaped separately.
-    for row in table:
+    for row in md_table:
         lines.append("| " + " | ".join(evidence.md(c).replace("\n", " ") for c in row) + " |")
+    md_text = "\n".join(lines) + "\n"
     csv_stream = io.StringIO(newline="")
     writer = csv.writer(csv_stream)
     writer.writerow(header)
-    writer.writerows([[csv_safe(c) for c in row] for row in table])
+    writer.writerows([[csv_safe(c) for c in row] for row in csv_table])
     base = str(Path(output_prefix).expanduser().resolve())
-    outputs = {base + ".md": "\n".join(lines) + "\n", base + ".csv": csv_stream.getvalue(),
+    outputs = {base + ".md": md_text, base + ".csv": csv_stream.getvalue(),
                base + ".evidence.json": {"fingerprint": context["fingerprint"], "sources": sources}}
-    if any(Path(path).exists() for path in outputs):
+    docx_target = Path(base + ".docx")
+    if any(Path(path).exists() for path in outputs) or (docx and docx_target.exists()):
         raise ValueError("Matrix output already exists; choose a new prefix")
     for path, value in outputs.items():
         evidence.write_new(path, value)
-    return {"files": list(outputs), "rows": len(rows), "columns": len(context["columns"])}
+    files = list(outputs)
+    if docx:
+        from scholar_tools.docx_writer import write_docx
+        files.append(str(write_docx(md_text, docx_target)))
+    return {"files": files, "rows": len(rows), "columns": len(context["columns"])}

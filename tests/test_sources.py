@@ -142,8 +142,10 @@ class CnkiFormatTests(unittest.TestCase):
 
     def test_index_suffix_stays_within_letters(self):
         record = zotero.parse_refworks(REFWORKS_TEXT)[0]
-        key = zotero.bibtex_key_for(zotero.cnki_candidate(record), 40)
-        self.assertTrue(key.endswith("z"), key)
+        cand = zotero.cnki_candidate(record)
+        key = zotero.bibtex_key_for(cand, 40)
+        self.assertRegex(key, r"^[a-z0-9]+[a-z]$")
+        self.assertNotEqual(zotero.bibtex_key_for(cand, 26), zotero.bibtex_key_for(cand, 27))
 
 
 class CrossrefMappingTests(unittest.TestCase):

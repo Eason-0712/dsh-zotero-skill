@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -27,6 +28,20 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from scholar_tools.cite_verify import verify_draft_citations, verify_markdown
+from scholar_tools.cn_export import (
+    decode_export_bytes,
+    detect_export_format,
+    parse_export_bytes,
+    parse_export_text,
+)
+from scholar_tools.docx_writer import write_docx
+from scholar_tools.formats import format_gbt7714
 
 DEFAULT_BASE_URL = os.environ.get("ZOTERO_LOCAL_BASE_URL", "http://127.0.0.1:23119")
 LOCAL_API_PREF = "extensions.zotero.httpServer.localAPI.enabled"
@@ -424,12 +439,30 @@ def export_bibtex(item_key: str | None = None, *, include_children: bool = False
     return text + "\n" if text else ""
 
 
+def atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> Path:
+    """Atomically write UTF-8 text via a temporary file in the same directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(prefix=".zotero-tmp-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(temp, path)
+        if mode is not None:
+            try:
+                os.chmod(path, mode)
+            except OSError:
+                pass
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+    return path
+
+
 def read_text_file(path: str | Path) -> str:
-    """Read JSON/Markdown that may come from PowerShell (UTF-16) or editors."""
+    """Read JSON/Markdown/exports in UTF-8, UTF-16/32 BOM, or GB18030/GBK."""
     data = Path(path).expanduser().read_bytes()
-    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        return data.decode("utf-16")
-    return data.decode("utf-8-sig")
+    text, _, _ = decode_export_bytes(data)
+    return text
 
 
 def write_text_output(text: str, out: str | None) -> None:
@@ -596,13 +629,12 @@ def cmd_probe(args: argparse.Namespace) -> None:
 
 def cmd_inventory(args: argparse.Namespace) -> None:
     endpoint = "items" if args.include_children else "items/top"
-    params = query({"sort": "title", "direction": "asc"})
-    rows = [summarize_item(item) for item in api_get(f"{LOCAL_USER}/{endpoint}?{params}")]
+    rows = [summarize_item(item) for item in fetch_all(f"{LOCAL_USER}/{endpoint}", {"sort": "title", "direction": "asc"})]
     dump_json(rows) if args.json else print_items(rows)
 
 
 def cmd_collections(args: argparse.Namespace) -> None:
-    rows = [summarize_collection(collection) for collection in api_get(f"{LOCAL_USER}/collections")]
+    rows = [summarize_collection(collection) for collection in all_collections()]
     if args.json:
         dump_json(rows)
         return
@@ -612,7 +644,7 @@ def cmd_collections(args: argparse.Namespace) -> None:
 
 
 def cmd_tags(args: argparse.Namespace) -> None:
-    rows = [summarize_tag(tag) for tag in api_get(f"{LOCAL_USER}/tags")]
+    rows = [summarize_tag(tag) for tag in fetch_all(f"{LOCAL_USER}/tags")]
     if args.json:
         dump_json(rows)
         return
@@ -655,17 +687,47 @@ def cmd_sync_bib(args: argparse.Namespace) -> None:
 
 
 def cmd_citations(args: argparse.Namespace) -> None:
-    params = query({"include": "data,citation", "style": args.style})
-    rows: list[dict[str, Any]] = []
-    for item in api_get(f"{LOCAL_USER}/items/top?{params}"):
-        row = summarize_item(item)
-        row["citation"] = item.get("citation")
-        rows.append(row)
+    style_norm = re.sub(r"[\s_-]+", "", str(args.style or "").lower())
+    has_selection = any(
+        getattr(args, field, None) for field in ("keys", "query", "tag", "collection", "all")
+    )
+    if style_norm in {"gbt7714", "gbt"}:
+        items = selected_items(args) if has_selection else fetch_all(f"{LOCAL_USER}/items/top")
+        rows: list[dict[str, Any]] = []
+        for idx, item in enumerate(items, 1):
+            row = summarize_item(item)
+            row["citation"] = format_gbt7714(item, index=idx)
+            rows.append(row)
+        rendered = "\n".join(row["citation"] for row in rows)
+    else:
+        if has_selection:
+            base_items = selected_items(args)
+            keys = [str(item.get("key") or (item.get("data") or {}).get("key") or "") for item in base_items]
+            keys = [k for k in keys if k]
+            raw_items: list[dict[str, Any]] = []
+            for start in range(0, len(keys), 50):
+                chunk = keys[start : start + 50]
+                params = query({"itemKey": ",".join(chunk), "include": "data,citation", "style": args.style, "limit": 50})
+                fetched = api_get(f"{LOCAL_USER}/items?{params}")
+                if isinstance(fetched, list):
+                    raw_items.extend(fetched)
+        else:
+            raw_items = fetch_all(f"{LOCAL_USER}/items/top", {"include": "data,citation", "style": args.style})
+        rows = []
+        for item in raw_items:
+            row = summarize_item(item)
+            row["citation"] = item.get("citation")
+            rows.append(row)
+        rendered = "\n".join(f"{row.get('key')} {row.get('citation')}" for row in rows)
+
+    if getattr(args, "out", None):
+        out_path = Path(args.out).expanduser().resolve()
+        atomic_write_text(out_path, (rendered + "\n") if rendered else "")
     if args.json:
         dump_json(rows)
         return
-    for row in rows:
-        print(f"{row.get('key')} {row.get('citation')}")
+    if rendered:
+        print(rendered)
 
 
 def cmd_children(args: argparse.Namespace) -> None:
@@ -716,9 +778,11 @@ def cmd_cite(args: argparse.Namespace) -> None:
     if len(extract_bibtex_keys(entry)) != 1:
         exit_with("Expected exactly one BibTeX entry; no files changed")
     backups = []
+    backup_dir = skill_config_dir() / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
     for path in (target, bib_path):
         if path.exists():
-            backup = path.with_name(path.name + ".backup-" + uuid.uuid4().hex[:12])
+            backup = backup_dir / (path.name + ".backup-" + uuid.uuid4().hex[:12])
             shutil.copy2(path, backup)
             backups.append(str(backup))
     citekey, added = append_bib_entry(bib_path, entry)
@@ -782,6 +846,7 @@ DEFAULT_DAILY_CONFIG: dict[str, Any] = {
     "max_per_venue": 3,
     "weights": {"venue": 0.45, "citations": 0.30, "relevance": 0.15, "recency": 0.10},
     "mailto": "",
+    "openalex_api_key": "",
     "schedule_time": "08:00",
 }
 MAX_DAILY_ITEMS = 30
@@ -843,9 +908,7 @@ def load_daily_config() -> dict[str, Any]:
 
 def save_daily_config(config: dict[str, Any]) -> Path:
     path = daily_config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return path
+    return atomic_write_text(path, json.dumps(config, ensure_ascii=False, indent=2) + "\n")
 
 
 def load_daily_state() -> dict[str, Any]:
@@ -863,7 +926,6 @@ def load_daily_state() -> dict[str, Any]:
 
 def save_daily_state(state: dict[str, Any]) -> Path:
     path = daily_state_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
     cutoff = time.time() - 90 * 86400
     seen: dict[str, str] = {}
     for key, stamp in state.get("seen", {}).items():
@@ -874,8 +936,32 @@ def save_daily_state(state: dict[str, Any]) -> Path:
         if when >= cutoff:
             seen[key] = stamp
     state["seen"] = seen
-    path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return path
+    return atomic_write_text(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+
+
+def resolve_openalex_api_key(explicit: str = "") -> str:
+    if explicit and explicit.strip():
+        return explicit.strip()
+    env_key = os.environ.get("OPENALEX_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    cfg_path = daily_config_path()
+    if cfg_path.is_file():
+        try:
+            stored = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(stored, dict) and str(stored.get("openalex_api_key") or "").strip():
+                return str(stored["openalex_api_key"]).strip()
+        except (OSError, json.JSONDecodeError):
+            pass
+    return ""
+
+
+def _retry_delay(exc: Exception, attempt: int) -> float:
+    if isinstance(exc, urllib.error.HTTPError) and exc.headers:
+        retry_after = exc.headers.get("Retry-After")
+        if retry_after and str(retry_after).strip().isdigit():
+            return min(10.0, max(0.5, float(str(retry_after).strip())))
+    return 1.5 * (attempt + 1)
 
 
 def openalex_get(
@@ -883,29 +969,46 @@ def openalex_get(
     params: dict[str, Any],
     mailto: str = "",
     *,
+    api_key: str = "",
     optional: bool = False,
     attempts: int = 3,
 ) -> dict[str, Any]:
     payload = {key: value for key, value in params.items() if value is not None}
     if mailto:
         payload["mailto"] = mailto
+    resolved_key = resolve_openalex_api_key(api_key)
+    if resolved_key:
+        payload["api_key"] = resolved_key
     url = OPENALEX_BASE + path + "?" + urllib.parse.urlencode(payload)
     request_headers = {
-        "User-Agent": "dsh-zotero-skill/0.2 (+https://github.com/Eason-0712/dsh-zotero-skill)"
+        "User-Agent": "dsh-zotero-skill/0.6 (+https://github.com/Eason-0712/dsh-zotero-skill)"
     }
-    last_error: Exception | None = None
+    last_error: str = ""
     for attempt in range(attempts):
         req = urllib.request.Request(url, headers=request_headers)
         try:
             with urllib.request.urlopen(req, timeout=10) as response:
                 return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            last_error = f"HTTP {status}"
+            delay = _retry_delay(exc, attempt)
+            exc.close()
+            if status in {429, 408, 500, 502, 503, 504} and attempt < attempts - 1:
+                time.sleep(delay)
+                continue
+            break
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-            last_error = exc
+            last_error = str(exc)
+            if resolved_key:
+                last_error = last_error.replace(resolved_key, "***")
             if attempt < attempts - 1:
                 time.sleep(1.5 * (attempt + 1))
+    if resolved_key and last_error:
+        last_error = last_error.replace(resolved_key, "***")
     if optional:
         print(f"OpenAlex request failed ({path}): {last_error}", file=sys.stderr)
-        return {}
+        return {"_error": last_error or "request failed"}
     exit_with(f"OpenAlex request failed ({path}): {last_error}")
 
 
@@ -916,7 +1019,9 @@ def fetch_openalex_works(
     *,
     include_preprints: bool = False,
     mailto: str = "",
+    api_key: str = "",
     pages: int = 1,
+    errors: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     types = "article|review|preprint" if include_preprints else "article|review"
     results: list[dict[str, Any]] = []
@@ -937,8 +1042,13 @@ def fetch_openalex_works(
                 ),
             },
             mailto,
+            api_key=api_key,
             optional=True,
         )
+        if isinstance(payload, dict) and payload.get("_error"):
+            if errors is not None:
+                errors.append(str(payload["_error"]))
+            break
         batch = payload.get("results") or []
         results.extend(batch)
         if len(batch) < 100:
@@ -959,21 +1069,30 @@ def crossref_get(
     payload = {key: value for key, value in params.items() if value is not None}
     url = CROSSREF_BASE + path + "?" + urllib.parse.urlencode(payload)
     request_headers = {
-        "User-Agent": "dsh-zotero-skill/0.5 (+https://github.com/Eason-0712/dsh-zotero-skill)"
+        "User-Agent": "dsh-zotero-skill/0.6 (+https://github.com/Eason-0712/dsh-zotero-skill)"
     }
-    last_error: Exception | None = None
+    last_error: str = ""
     for attempt in range(attempts):
         req = urllib.request.Request(url, headers=request_headers)
         try:
             with urllib.request.urlopen(req, timeout=15) as response:
                 return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            last_error = f"HTTP {status}"
+            delay = _retry_delay(exc, attempt)
+            exc.close()
+            if status in {429, 408, 500, 502, 503, 504} and attempt < attempts - 1:
+                time.sleep(delay)
+                continue
+            break
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-            last_error = exc
+            last_error = str(exc)
             if attempt < attempts - 1:
                 time.sleep(1.5 * (attempt + 1))
     if optional:
         print(f"Crossref request failed ({path}): {last_error}", file=sys.stderr)
-        return {}
+        return {"_error": last_error or "request failed"}
     exit_with(f"Crossref request failed ({path}): {last_error}")
 
 
@@ -1041,7 +1160,9 @@ def fetch_crossref_works(
 
 
 
-def fetch_source_metrics(source_ids: list[str], mailto: str = "") -> dict[str, dict[str, Any]]:
+def fetch_source_metrics(
+    source_ids: list[str], mailto: str = "", *, api_key: str = ""
+) -> dict[str, dict[str, Any]]:
     metrics: dict[str, dict[str, Any]] = {}
     ids = [
         re.sub(r"^https?://openalex\.org/", "", str(source_id))
@@ -1058,6 +1179,7 @@ def fetch_source_metrics(source_ids: list[str], mailto: str = "") -> dict[str, d
                 "select": "id,display_name,summary_stats,issn_l",
             },
             mailto,
+            api_key=api_key,
             optional=True,
         )
         for source in payload.get("results") or []:
@@ -1164,23 +1286,73 @@ def score_candidate(
     }
 
 
-def library_has_item(title: str, doi: str) -> bool:
-    words = " ".join(normalize_text(title).split()[:6])
-    if not words:
-        return False
+def library_index() -> tuple[set[str], set[str]]:
+    """Preload DOIs and normalized titles of all top-level Zotero items for fast dedup."""
+    dois: set[str] = set()
+    titles: set[str] = set()
     try:
-        params = query({"q": words, "limit": 10})
-        items = api_get(f"{LOCAL_USER}/items/top?{params}")
+        items = fetch_all(f"{LOCAL_USER}/items/top")
     except SystemExit:
-        return False
-    target = normalize_text(title)
+        return dois, titles
     for item in items:
         data = item.get("data", item)
-        if normalize_text(data.get("title")) == target:
+        item_doi = normalize_doi(data.get("DOI") or data.get("doi"))
+        if item_doi:
+            dois.add(item_doi)
+        item_title = normalize_text(data.get("title"))
+        if item_title:
+            titles.add(item_title)
+    return dois, titles
+
+
+def library_has_item(
+    title: str,
+    doi: str,
+    *,
+    index: tuple[set[str], set[str]] | None = None,
+) -> bool:
+    norm_doi = normalize_doi(doi)
+    target = normalize_text(title)
+    if index is not None:
+        dois, titles = index
+        if norm_doi and norm_doi in dois:
             return True
-        if doi and normalize_doi(data.get("DOI") or data.get("doi")) == doi:
+        if target and target in titles:
             return True
+        return False
+
+    queries: list[str] = []
+    words = " ".join(target.split()[:6])
+    if words:
+        queries.append(words)
+    if norm_doi and norm_doi not in queries:
+        queries.append(norm_doi)
+    if not queries:
+        return False
+    for q_text in queries:
+        try:
+            params = query({"q": q_text, "limit": 10})
+            items = api_get(f"{LOCAL_USER}/items/top?{params}")
+        except SystemExit:
+            return False
+        for item in items:
+            data = item.get("data", item)
+            if target and normalize_text(data.get("title")) == target:
+                return True
+            if norm_doi and normalize_doi(data.get("DOI") or data.get("doi")) == norm_doi:
+                return True
     return False
+
+
+def _alpha_suffix(index: int) -> str:
+    if index <= 0:
+        return ""
+    chars: list[str] = []
+    n = index
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        chars.append(chr(ord("a") + rem))
+    return "".join(reversed(chars))
 
 
 def bibtex_key_for(candidate: dict[str, Any], index: int = 0) -> str:
@@ -1191,14 +1363,28 @@ def bibtex_key_for(candidate: dict[str, Any], index: int = 0) -> str:
         if parts:
             surname = re.sub(r"[^a-z0-9]", "", parts[-1]) or "anon"
     year = str(candidate.get("published") or "")[:4] or "n"
-    words = [word for word in normalize_text(candidate.get("title")).split() if len(word) > 2]
-    word = re.sub(r"[^a-z0-9]", "", words[0]) if words else "paper"
+    ascii_words = [
+        w for w in re.findall(r"[a-z0-9]+", str(candidate.get("title") or "").lower()) if len(w) > 2
+    ]
+    word = ascii_words[0] if ascii_words else "paper"
     if not re.fullmatch(r"[a-z0-9]+", surname) or (surname == "anon" and authors):
         surname = "cn"
     if not re.fullmatch(r"[a-z0-9]+", word or ""):
         word = "paper"
-    suffix = "" if index == 0 else chr(ord("a") + min(index, 25))
+    suffix = _alpha_suffix(index)
     return f"{surname}{year}{word or 'paper'}{suffix}"
+
+
+def build_bibtex_batch(candidates: list[dict[str, Any]]) -> str:
+    """Build BibTeX entries for a batch while avoiding citekey collisions (>26 safe)."""
+    seen_counts: dict[str, int] = {}
+    entries: list[str] = []
+    for candidate in candidates:
+        base_key = bibtex_key_for(candidate, 0)
+        collision_idx = seen_counts.get(base_key, 0)
+        seen_counts[base_key] = collision_idx + 1
+        entries.append(build_bibtex_entry(candidate, collision_idx))
+    return "\n\n".join(entries)
 
 
 def escape_bibtex(value: str) -> str:
@@ -1238,6 +1424,7 @@ def collect_daily_candidates(config: dict[str, Any]) -> tuple[list[dict[str, Any
     today = date.today()
     start = today - timedelta(days=config["days_back"])
     mailto = config.get("mailto") or ""
+    api_key = str(config.get("openalex_api_key") or "")
     works: list[dict[str, Any]] = []
     for topic in config["topics"]:
         works.extend(
@@ -1247,6 +1434,7 @@ def collect_daily_candidates(config: dict[str, Any]) -> tuple[list[dict[str, Any
                 today.isoformat(),
                 include_preprints=bool(config.get("include_preprints")),
                 mailto=mailto,
+                api_key=api_key,
             )
         )
 
@@ -1275,7 +1463,7 @@ def collect_daily_candidates(config: dict[str, Any]) -> tuple[list[dict[str, Any
             cached_on = None
         if cached_on is None or (today - cached_on).days >= 30:
             stale.append(source_id)
-    for source_id, source in fetch_source_metrics(stale, mailto).items():
+    for source_id, source in fetch_source_metrics(stale, mailto, api_key=api_key).items():
         cache[source_id] = {
             "date": today.isoformat(),
             "display_name": source.get("display_name"),
@@ -1296,6 +1484,7 @@ def collect_daily_candidates(config: dict[str, Any]) -> tuple[list[dict[str, Any
     candidates: list[dict[str, Any]] = []
     skipped = {"seen": len(works) - len(unique), "low_venue": 0, "in_library": 0}
     api_up = request("/api/", timeout=2).ok
+    lib_idx = library_index() if api_up else None
     for key, work in unique.items():
         candidate = score_candidate(work, venue_stats, config.get("weights") or {}, today)
         candidate["dedup_key"] = key
@@ -1304,7 +1493,7 @@ def collect_daily_candidates(config: dict[str, Any]) -> tuple[list[dict[str, Any
         if candidate["venue_score"] < float(config.get("min_venue_score") or 0):
             skipped["low_venue"] += 1
             continue
-        if api_up and library_has_item(candidate["title"], candidate["doi"]):
+        if api_up and library_has_item(candidate["title"], candidate["doi"], index=lib_idx):
             skipped["in_library"] += 1
             continue
         candidates.append(candidate)
@@ -1380,7 +1569,7 @@ def cmd_daily(args: argparse.Namespace) -> None:
     if not request("/connector/ping", timeout=5).ok:
         exit_with("Zotero connector is not reachable; start Zotero and retry")
 
-    bibtex = "\n\n".join(build_bibtex_entry(item, index) for index, item in enumerate(selected))
+    bibtex = build_bibtex_batch(selected)
     session = f"dsh-daily-{uuid.uuid4().hex}"
     path = f"/connector/import?{query({'session': session})}"
     response = require_ok(connector_post(path, bibtex, content_type="text/plain"), f"POST {path}")
@@ -1437,6 +1626,9 @@ def cmd_daily_config(args: argparse.Namespace) -> None:
     if args.min_venue is not None:
         config["min_venue_score"] = max(0.0, float(args.min_venue))
         changed = True
+    if getattr(args, "openalex_key", None) is not None:
+        config["openalex_api_key"] = args.openalex_key.strip()
+        changed = True
     if args.time is not None:
         config["schedule_time"] = args.time
         changed = True
@@ -1453,10 +1645,90 @@ def cmd_daily_config(args: argparse.Namespace) -> None:
 
 
 def cmd_daily_schedule(args: argparse.Namespace) -> None:
-    if platform.system() != "Windows":
-        exit_with("daily-schedule currently supports Windows Task Scheduler only")
+    system = platform.system()
     config = load_daily_config()
     name = args.name or DAILY_TASK_NAME
+    log_path = skill_config_dir() / "daily.log"
+    script = Path(__file__).resolve()
+
+    if system == "Darwin":
+        plist_dir = Path.home() / "Library/LaunchAgents"
+        label = f"com.dsh.zotero.{re.sub(r'[^A-Za-z0-9._-]', '-', name)}"
+        plist = plist_dir / f"{label}.plist"
+        if args.remove:
+            subprocess.run(["launchctl", "unload", str(plist)], capture_output=True, text=True)
+            existed = plist.exists()
+            plist.unlink(missing_ok=True)
+            dump_json({"task": label, "removed": existed, "plist": str(plist)})
+            return
+        time_text = args.time or str(config.get("schedule_time") or "08:00")
+        if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", time_text):
+            exit_with("Schedule time must look like HH:MM (24-hour), e.g. 08:30")
+        hour, minute = [int(part) for part in time_text.split(":")]
+        config["schedule_time"] = time_text
+        save_daily_config(config)
+        plist_dir.mkdir(parents=True, exist_ok=True)
+        plist_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+            '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0"><dict>\n'
+            f"  <key>Label</key><string>{label}</string>\n"
+            f"  <key>ProgramArguments</key><array><string>{sys.executable}</string>"
+            f"<string>{script}</string><string>daily</string></array>\n"
+            "  <key>StartCalendarInterval</key><dict>"
+            f"<key>Hour</key><integer>{hour}</integer>"
+            f"<key>Minute</key><integer>{minute}</integer></dict>\n"
+            f"  <key>StandardOutPath</key><string>{log_path}</string>\n"
+            f"  <key>StandardErrorPath</key><string>{log_path}</string>\n"
+            "</dict></plist>\n"
+        )
+        atomic_write_text(plist, plist_xml)
+        subprocess.run(["launchctl", "unload", str(plist)], capture_output=True, text=True)
+        res = subprocess.run(["launchctl", "load", str(plist)], capture_output=True, text=True)
+        dump_json(
+            {
+                "task": label,
+                "created": res.returncode == 0,
+                "time": time_text,
+                "plist": str(plist),
+                "log": str(log_path),
+                "message": (res.stdout or res.stderr).strip(),
+            }
+        )
+        return
+
+    if system != "Windows":
+        # Linux / BSD crontab fallback
+        marker = f"# {name}"
+        existing = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+        lines = existing.stdout.splitlines() if existing.returncode == 0 else []
+        filtered = [ln for ln in lines if marker not in ln]
+        if args.remove:
+            removed = len(filtered) != len(lines)
+            subprocess.run(["crontab", "-"], input="\n".join(filtered) + ("\n" if filtered else ""), text=True, check=True)
+            dump_json({"task": name, "removed": removed})
+            return
+        time_text = args.time or str(config.get("schedule_time") or "08:00")
+        if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", time_text):
+            exit_with("Schedule time must look like HH:MM (24-hour), e.g. 08:30")
+        hour, minute = [int(part) for part in time_text.split(":")]
+        config["schedule_time"] = time_text
+        save_daily_config(config)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        filtered.append(f'{minute} {hour} * * * "{sys.executable}" "{script}" daily >> "{log_path}" 2>&1 {marker}')
+        res = subprocess.run(["crontab", "-"], input="\n".join(filtered) + "\n", capture_output=True, text=True)
+        dump_json(
+            {
+                "task": name,
+                "created": res.returncode == 0,
+                "time": time_text,
+                "log": str(log_path),
+                "message": (res.stdout or res.stderr).strip(),
+            }
+        )
+        return
+
     if args.remove:
         result = subprocess.run(
             ["schtasks", "/Delete", "/F", "/TN", name],
@@ -1480,8 +1752,6 @@ def cmd_daily_schedule(args: argparse.Namespace) -> None:
     save_daily_config(config)
 
     wrapper = skill_config_dir() / "daily.cmd"
-    log_path = skill_config_dir() / "daily.log"
-    script = Path(__file__).resolve()
     wrapper.parent.mkdir(parents=True, exist_ok=True)
     wrapper.write_text(
         "@echo off\r\n"
@@ -1538,61 +1808,95 @@ TIER_CORE = 0.60
 TIER_IMPORTANT = 0.42
 
 METHOD_PATTERNS: list[tuple[str, str]] = [
-    ("transformer", r"\btransformers?\b"),
-    ("cnn", r"\b(?:cnns?|convolutional neural networks?|convnets?)\b"),
-    ("gnn", r"\b(?:gnns?|graph neural networks?|graph attention)\b"),
-    ("rnn", r"\b(?:rnn|rnns|recurrent neural networks?|lstms?|gru)\b"),
-    ("gan", r"\b(?:gans?|generative adversarial)\b"),
-    ("diffusion", r"\bdiffusion\b"),
-    ("vae", r"\b(?:vae|variational autoencoders?)\b"),
-    ("reinforcement", r"\breinforcement learning\b"),
-    ("self-supervised", r"\bself[- ]supervised\b"),
-    ("contrastive", r"\bcontrastive\b"),
-    ("distillation", r"\bknowledge distillation\b"),
-    ("federated", r"\bfederated learning\b"),
-    ("transfer", r"\btransfer learning\b"),
-    ("few-shot", r"\b(?:few[- ]shot|zero[- ]shot|one[- ]shot)\b"),
-    ("spiking", r"\bspiking neural networks?\b"),
-    ("mamba", r"\b(?:mamba|state[- ]space model)\b"),
-    ("eegnet", r"\beegnet\b"),
-    ("tcnet", r"\b(?:atcnet|ctnet|tcnet)\b"),
-    ("pose", r"\b(?:6d pose|six[- ]dimensional pose|pose estimation|pose regression)\b"),
-    ("point-cloud", r"\bpoint clouds?\b"),
-    ("grasping", r"\b(?:grasp detection|grasp pose|grasp planning|grasping)\b"),
-    ("detection", r"\bobject detection\b"),
-    ("segmentation", r"\bsemantic segmentation\b"),
-    ("depth", r"\bdepth estimation\b"),
-    ("autoencoder", r"\bautoencoders?\b"),
-    ("svm", r"\b(?:svm|support vector machines?)\b"),
-    ("graph-learning", r"\bgraph learning\b"),
+    ("transformer", r"(?:(?<![a-z0-9])transformers?(?![a-z0-9]))"),
+    ("cnn", r"(?:(?<![a-z0-9])(?:cnns?|convolutional neural networks?|convnets?)(?![a-z0-9])|卷积神经网络)"),
+    ("gnn", r"(?:(?<![a-z0-9])(?:gnns?|graph neural networks?|graph attention)(?![a-z0-9])|图神经网络|图卷积|图注意力)"),
+    ("rnn", r"(?:(?<![a-z0-9])(?:rnn|rnns|recurrent neural networks?|lstms?|gru)(?![a-z0-9])|循环神经网络|长短期记忆)"),
+    ("gan", r"(?:(?<![a-z0-9])(?:gans?|generative adversarial)(?![a-z0-9])|生成对抗)"),
+    ("diffusion", r"(?:(?<![a-z0-9])diffusion(?![a-z0-9])|扩散模型)"),
+    ("vae", r"(?:(?<![a-z0-9])(?:vae|variational autoencoders?)(?![a-z0-9])|变分自编码)"),
+    ("reinforcement", r"(?:(?<![a-z0-9])reinforcement learning(?![a-z0-9])|强化学习)"),
+    ("self-supervised", r"(?:(?<![a-z0-9])self[- ]supervised(?![a-z0-9])|自监督)"),
+    ("contrastive", r"(?:(?<![a-z0-9])contrastive(?![a-z0-9])|对比学习)"),
+    ("distillation", r"(?:(?<![a-z0-9])knowledge distillation(?![a-z0-9])|知识蒸馏)"),
+    ("federated", r"(?:(?<![a-z0-9])federated learning(?![a-z0-9])|联邦学习)"),
+    ("transfer", r"(?:(?<![a-z0-9])transfer learning(?![a-z0-9])|迁移学习|域适应|领域自适应)"),
+    ("few-shot", r"(?:(?<![a-z0-9])(?:few[- ]shot|zero[- ]shot|one[- ]shot)(?![a-z0-9])|小样本|零样本|少样本)"),
+    ("spiking", r"(?:(?<![a-z0-9])spiking neural networks?(?![a-z0-9])|脉冲神经网络)"),
+    ("mamba", r"(?:(?<![a-z0-9])(?:mamba|state[- ]space model)(?![a-z0-9])|状态空间模型)"),
+    ("eegnet", r"(?<![a-z0-9])eegnet(?![a-z0-9])"),
+    ("tcnet", r"(?<![a-z0-9])(?:atcnet|ctnet|tcnet)(?![a-z0-9])"),
+    ("pose", r"(?:(?<![a-z0-9])(?:6d pose|six[- ]dimensional pose|pose estimation|pose regression)(?![a-z0-9])|位姿估计)"),
+    ("point-cloud", r"(?:(?<![a-z0-9])point clouds?(?![a-z0-9])|点云)"),
+    ("grasping", r"(?:(?<![a-z0-9])(?:grasp detection|grasp pose|grasp planning|grasping)(?![a-z0-9])|抓取检测|抓取位姿|抓取规划)"),
+    ("detection", r"(?:(?<![a-z0-9])object detection(?![a-z0-9])|目标检测)"),
+    ("segmentation", r"(?:(?<![a-z0-9])semantic segmentation(?![a-z0-9])|语义分割|实例分割)"),
+    ("depth", r"(?:(?<![a-z0-9])depth estimation(?![a-z0-9])|深度估计)"),
+    ("autoencoder", r"(?:(?<![a-z0-9])autoencoders?(?![a-z0-9])|自编码器)"),
+    ("svm", r"(?:(?<![a-z0-9])(?:svm|support vector machines?)(?![a-z0-9])|支持向量机)"),
+    ("graph-learning", r"(?:(?<![a-z0-9])graph learning(?![a-z0-9])|图学习)"),
 ]
 
 DATASET_PATTERNS: list[tuple[str, str]] = [
-    ("SEED", r"\bseed(?:[- ]?iv|[- ]?v)?\b"),
-    ("DEAP", r"\bdeap\b"),
-    ("DREAMER", r"\bdreamer\b"),
-    ("MPED", r"\bmped\b"),
-    ("PhysioNet", r"\bphysionet\b"),
-    ("CHB-MIT", r"\bchb[- ]?mit\b"),
-    ("TUSZ", r"\btusz\b"),
-    ("TUAB", r"\btuab\b"),
-    ("Bonn", r"\bbonn\b"),
-    ("CHSZ", r"\bchsz\b"),
-    ("BCI-IV-2a", r"\b(?:bci\s*competition\s*iv|iv[- ]?2a)\b"),
-    ("EEGMMIDB", r"\b(?:eegmmidb|physionet\s+motor\s+movement)\b"),
-    ("ImageNet", r"\bimagenet\b"),
-    ("COCO", r"\bcoco\b"),
-    ("YCB", r"\bycb\b"),
-    ("GraspNet", r"\bgraspnet\b"),
-    ("Cornell", r"\bcornell\b"),
-    ("Jacquard", r"\bjacquard\b"),
-    ("LINEMOD", r"\bline[- ]?mod\b"),
-    ("MetaGraspNet", r"\bmetagraspnet\b"),
-    ("KITTI", r"\bkitti\b"),
-    ("nuScenes", r"\bnuscenes\b"),
-    ("ScanNet", r"\bscannet\b"),
-    ("ModelNet", r"\bmodelnet\b"),
+    ("SEED", r"(?<![a-z0-9])seed(?:[- ]?iv|[- ]?v)?(?![a-z0-9])"),
+    ("DEAP", r"(?<![a-z0-9])deap(?![a-z0-9])"),
+    ("DREAMER", r"(?<![a-z0-9])dreamer(?![a-z0-9])"),
+    ("MPED", r"(?<![a-z0-9])mped(?![a-z0-9])"),
+    ("PhysioNet", r"(?<![a-z0-9])physionet(?![a-z0-9])"),
+    ("CHB-MIT", r"(?<![a-z0-9])chb[- ]?mit(?![a-z0-9])"),
+    ("TUSZ", r"(?<![a-z0-9])tusz(?![a-z0-9])"),
+    ("TUAB", r"(?<![a-z0-9])tuab(?![a-z0-9])"),
+    ("Bonn", r"(?<![a-z0-9])bonn(?![a-z0-9])"),
+    ("CHSZ", r"(?<![a-z0-9])chsz(?![a-z0-9])"),
+    ("BCI-IV-2a", r"(?<![a-z0-9])(?:bci\s*competition\s*iv|iv[- ]?2a)(?![a-z0-9])"),
+    ("EEGMMIDB", r"(?<![a-z0-9])(?:eegmmidb|physionet\s+motor\s+movement)(?![a-z0-9])"),
+    ("ImageNet", r"(?<![a-z0-9])imagenet(?![a-z0-9])"),
+    ("COCO", r"(?<![a-z0-9])coco(?![a-z0-9])"),
+    ("YCB", r"(?<![a-z0-9])ycb(?![a-z0-9])"),
+    ("GraspNet", r"(?<![a-z0-9])graspnet(?![a-z0-9])"),
+    ("Cornell", r"(?<![a-z0-9])cornell(?![a-z0-9])"),
+    ("Jacquard", r"(?<![a-z0-9])jacquard(?![a-z0-9])"),
+    ("LINEMOD", r"(?<![a-z0-9])line[- ]?mod(?![a-z0-9])"),
+    ("MetaGraspNet", r"(?<![a-z0-9])metagraspnet(?![a-z0-9])"),
+    ("KITTI", r"(?<![a-z0-9])kitti(?![a-z0-9])"),
+    ("nuScenes", r"(?<![a-z0-9])nuscenes(?![a-z0-9])"),
+    ("ScanNet", r"(?<![a-z0-9])scannet(?![a-z0-9])"),
+    ("ModelNet", r"(?<![a-z0-9])modelnet(?![a-z0-9])"),
 ]
+
+
+def load_custom_taxonomy() -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Load optional user-defined method/dataset patterns from taxonomy.json."""
+    path = skill_config_dir() / "taxonomy.json"
+    if not path.is_file():
+        return [], []
+    raw = load_json_file(path, {})
+    if not isinstance(raw, dict):
+        return [], []
+
+    def compile_group(section: Any) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        if not isinstance(section, dict):
+            return out
+        for label, synonyms in section.items():
+            name = str(label).strip()
+            if not name:
+                continue
+            terms = [str(s).strip() for s in synonyms] if isinstance(synonyms, list) else [str(synonyms).strip()]
+            parts: list[str] = []
+            for term in terms:
+                if not term:
+                    continue
+                escaped = re.escape(term.lower())
+                if re.fullmatch(r"[a-z0-9_ .-]+", term.lower()):
+                    parts.append(rf"(?<![a-z0-9]){escaped}(?![a-z0-9])")
+                else:
+                    parts.append(escaped)
+            if parts:
+                out.append((name, "(?:" + "|".join(parts) + ")"))
+        return out
+
+    return compile_group(raw.get("methods")), compile_group(raw.get("datasets"))
 
 TAG_SCOPE_PREFIXES = ("project:", "topic:", "method:", "dataset:", "venue:", "year:", "auto:")
 
@@ -1610,10 +1914,8 @@ def load_json_file(path: Path, default: Any) -> Any:
         return default
 
 
-def save_json_file(path: Path, payload: Any) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return path
+def save_json_file(path: Path, payload: Any, *, mode: int | None = None) -> Path:
+    return atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", mode=mode)
 
 
 def header_value(headers: dict[str, str], name: str) -> str:
@@ -1709,7 +2011,7 @@ def authorize_zotero(app_name: str = WRITE_APP_NAME) -> dict[str, Any]:
         "remember": bool((body or {}).get("remember")),
         "authorizedAt": now_iso(),
     }
-    save_json_file(local_key_path(), record)
+    save_json_file(local_key_path(), record, mode=0o600)
     return record
 
 
@@ -1752,10 +2054,15 @@ def item_full(item_key: str) -> dict[str, Any]:
 
 
 def patch_item(
-    item_key: str, fields: dict[str, Any], *, dry_run: bool = False
+    item_key: str,
+    fields: dict[str, Any],
+    *,
+    dry_run: bool = False,
+    version: int | str | None = None,
 ) -> dict[str, Any]:
-    current = item_full(item_key)
-    version = current.get("version")
+    if not dry_run and version is None:
+        current = item_full(item_key)
+        version = current.get("version")
     result = {
         "key": item_key,
         "version": version,
@@ -1793,8 +2100,7 @@ def fetch_all(path: str, params: dict[str, Any] | None = None) -> list[dict[str,
 
 
 def all_collections() -> list[dict[str, Any]]:
-    payload = api_get(f"{LOCAL_USER}/collections")
-    return payload if isinstance(payload, list) else []
+    return fetch_all(f"{LOCAL_USER}/collections")
 
 
 def find_collection(name: str) -> dict[str, Any] | None:
@@ -1853,7 +2159,9 @@ def selected_items(args: argparse.Namespace) -> list[dict[str, Any]]:
     if keys:
         return [item_full(key) for key in keys]
 
-    limit = clamp_int(getattr(args, "limit", None) or 200, 1, 5000, 200)
+    raw_limit = getattr(args, "limit", None)
+    default_limit = 10000 if getattr(args, "all", False) else 200
+    limit = clamp_int(raw_limit if raw_limit is not None else default_limit, 1, 10000, default_limit)
     params: dict[str, Any] = {}
     if getattr(args, "query", None):
         params["q"] = args.query
@@ -1899,8 +2207,23 @@ def record_from_item(item: dict[str, Any]) -> dict[str, Any]:
     )
     tags = [entry.get("tag") for entry in data.get("tags") or [] if entry.get("tag")]
     terms = extract_terms(f"{data.get('title') or ''} {data.get('abstractNote') or ''}")
+    methods = list(terms["methods"])
+    datasets = list(terms["datasets"])
+    for tag in tags:
+        text_tag = str(tag)
+        for prefix in ("method:", "auto:method:"):
+            if text_tag.startswith(prefix):
+                val = text_tag[len(prefix) :].strip()
+                if val and val not in methods:
+                    methods.append(val)
+        for prefix in ("dataset:", "auto:dataset:"):
+            if text_tag.startswith(prefix):
+                val = text_tag[len(prefix) :].strip()
+                if val and val not in datasets:
+                    datasets.append(val)
     return {
         "key": item.get("key") or data.get("key"),
+        "version": item.get("version"),
         "itemType": data.get("itemType"),
         "title": data.get("title") or "",
         "year": year_from_date(data.get("date")),
@@ -1910,22 +2233,29 @@ def record_from_item(item: dict[str, Any]) -> dict[str, Any]:
         "url": data.get("url") or "",
         "tags": tags,
         "collections": list(data.get("collections") or []),
-        "methods": terms["methods"],
-        "datasets": terms["datasets"],
+        "methods": methods,
+        "datasets": datasets,
     }
 
 
 def extract_terms(text: str) -> dict[str, list[str]]:
     lowered = str(text or "").lower()
-    methods = [name for name, pattern in METHOD_PATTERNS if re.search(pattern, lowered)]
-    datasets = [name for name, pattern in DATASET_PATTERNS if re.search(pattern, lowered)]
+    custom_methods, custom_datasets = load_custom_taxonomy()
+    methods = list(dict.fromkeys(
+        name for name, pattern in (METHOD_PATTERNS + custom_methods) if re.search(pattern, lowered)
+    ))
+    datasets = list(dict.fromkeys(
+        name for name, pattern in (DATASET_PATTERNS + custom_datasets) if re.search(pattern, lowered)
+    ))
     return {"methods": methods, "datasets": datasets}
 
 
 # --- discovery: find / frontier / screen ------------------------------------
 
 
-def venue_stats_for(works: list[dict[str, Any]], mailto: str = "") -> dict[str, dict[str, Any]]:
+def venue_stats_for(
+    works: list[dict[str, Any]], mailto: str = "", *, api_key: str = ""
+) -> dict[str, dict[str, Any]]:
     state = load_daily_state()
     cache = state.get("venues") if isinstance(state.get("venues"), dict) else {}
     today = date.today()
@@ -1941,7 +2271,7 @@ def venue_stats_for(works: list[dict[str, Any]], mailto: str = "") -> dict[str, 
             cached_on = None
         if cached_on is None or (today - cached_on).days >= 30:
             stale.append(source)
-    for source, payload in fetch_source_metrics(stale, mailto).items():
+    for source, payload in fetch_source_metrics(stale, mailto, api_key=api_key).items():
         cache[source] = {
             "date": today.isoformat(),
             "display_name": payload.get("display_name"),
@@ -1967,8 +2297,10 @@ def gather_candidates(
     *,
     include_preprints: bool = False,
     mailto: str = "",
+    api_key: str = "",
     pages: int = 1,
     sources: tuple[str, ...] = ("openalex",),
+    errors: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     works: list[dict[str, Any]] = []
     for topic in queries:
@@ -1980,7 +2312,9 @@ def gather_candidates(
                     end_date,
                     include_preprints=include_preprints,
                     mailto=mailto,
+                    api_key=api_key,
                     pages=pages,
+                    errors=errors,
                 )
             )
         if "crossref" in sources:
@@ -1996,7 +2330,7 @@ def gather_candidates(
     if not works:
         return []
 
-    venue_stats = venue_stats_for(works, mailto)
+    venue_stats = venue_stats_for(works, mailto, api_key=api_key)
     today = date.today()
     weights = DEFAULT_DAILY_CONFIG["weights"]
     candidates: list[dict[str, Any]] = []
@@ -2041,9 +2375,7 @@ def import_candidates(
 ) -> dict[str, Any]:
     if not candidates:
         return {"imported": 0, "session": None}
-    text = "\n\n".join(
-        build_bibtex_entry(candidate, index) for index, candidate in enumerate(candidates)
-    )
+    text = build_bibtex_batch(candidates)
     session = session or f"dsh-{uuid.uuid4().hex}"
     path = f"/connector/import?{query({'session': session})}"
     response = require_ok(connector_post(path, text, content_type="text/plain"), f"POST {path}")
@@ -2098,43 +2430,13 @@ def open_in_browser(url: str) -> bool:
 
 
 def detect_cnki_format(text: str) -> str:
-    head = "\n".join(text.replace("\ufeff", "").splitlines()[:60])
-    if re.search(r"(?m)^%[0-9A-Za-z@]", head):
-        return "endnote"
-    if re.search(r"(?m)^RT\s", head):
-        return "refworks"
-    return ""
-
-
-def _cnki_lines(text: str) -> list[str]:
-    return [line.rstrip("\r") for line in text.replace("\ufeff", "").splitlines()]
+    return detect_export_format(text)
 
 
 def parse_refworks(text: str) -> list[dict[str, Any]]:
-    """Parse the CNKI RefWorks-tagged export; unknown tags are kept as-is."""
-    records: list[dict[str, str]] = []
-    current: dict[str, str] | None = None
-    last = ""
-    for line in _cnki_lines(text):
-        if not line.strip():
-            continue
-        match = re.match(r"^([A-Z][A-Z0-9])\s(.*)$", line)
-        if not match:
-            if current is not None and last:
-                current[last] = (current[last] + " " + line.strip()).strip()
-            continue
-        tag, value = match.group(1), match.group(2).strip()
-        if tag == "RT":
-            current = {"RT": value}
-            records.append(current)  # type: ignore[arg-type]
-            last = "RT"
-            continue
-        if current is None:
-            current = {}
-            records.append(current)  # type: ignore[arg-type]
-        current[tag] = f"{current[tag]} {value}".strip() if tag in current else value
-        last = tag
-    return [refworks_to_record(record) for record in records if record.get("T1") or record.get("T0")]
+    """Parse CNKI RefWorks-tagged export; delegates to scholar_tools.cn_export."""
+    _, records, _ = parse_export_text(text, fmt="refworks")
+    return records
 
 
 def refworks_to_record(fields: dict[str, str]) -> dict[str, Any]:
@@ -2162,57 +2464,17 @@ def refworks_to_record(fields: dict[str, str]) -> dict[str, Any]:
 
 def parse_endnote(text: str) -> list[dict[str, Any]]:
     """Parse EndNote / NoteExpress tagged exports (%0 %A %T %J %D ...)."""
-    raw: list[dict[str, Any]] = []
-    current: dict[str, Any] | None = None
-    for line in _cnki_lines(text):
-        if not line.strip():
-            continue
-        match = re.match(r"^%([0-9A-Za-z@])\s?(.*)$", line)
-        if not match:
-            continue
-        tag, value = match.group(1), match.group(2).strip()
-        if tag == "0":
-            current = {"type": value, "authors": []}
-            raw.append(current)
-            continue
-        if current is None:
-            current = {"authors": []}
-            raw.append(current)
-        if tag == "A":
-            if value:
-                current["authors"].append(value)
-        else:
-            current[tag] = value
-    records = []
-    for entry in raw:
-        pages = str(entry.get("P") or "").strip()
-        records.append(
-            {
-                "title": str(entry.get("T") or "").strip(),
-                "journal": str(entry.get("J") or "").strip(),
-                "authors": entry.get("authors") or [],
-                "year": str(entry.get("D") or "").strip()[:4],
-                "volume": str(entry.get("V") or "").strip(),
-                "issue": str(entry.get("N") or "").strip(),
-                "pages": pages,
-                "doi": str(entry.get("R") or "").strip(),
-                "abstract": str(entry.get("X") or "").strip(),
-                "keywords": str(entry.get("K") or entry.get("K1") or "").strip(),
-                "type": str(entry.get("type") or "").strip(),
-            }
-        )
-    return [record for record in records if record["title"]]
+    _, records, _ = parse_export_text(text, fmt="endnote")
+    return records
 
 
-def cnki_records(text: str) -> tuple[str, list[dict[str, Any]]]:
-    fmt = detect_cnki_format(text)
-    if fmt == "endnote":
-        return fmt, parse_endnote(text)
-    if fmt == "refworks":
-        return fmt, parse_refworks(text)
-    exit_with(
-        "无法识别的知网导出格式。请在知网选择 RefWorks、EndNote 或 NoteExpress 格式重新导出。"
-    )
+def cnki_records(text: str, fmt: str | None = None) -> tuple[str, list[dict[str, Any]]]:
+    try:
+        chosen, records, _ = parse_export_text(text, fmt=fmt)
+        return chosen, records
+    except ValueError as exc:
+        exit_with(str(exc))
+        raise AssertionError("unreachable")
 
 
 def cnki_candidate(record: dict[str, Any], index: int = 0) -> dict[str, Any]:
@@ -2254,22 +2516,35 @@ def cnki_rows(records: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]
 
 
 def cmd_cnki_search(args: argparse.Namespace) -> None:
+    site = getattr(args, "site", "cnki") or "cnki"
     queries = [part.strip() for part in args.query if part and part.strip()]
     if not queries:
         exit_with("Provide at least one query")
-    links = [
-        {
-            "query": query,
-            "url": cnki_search_url(
-                query, field=args.field, journals_only=args.journals_only
-            ),
-        }
-        for query in queries
-    ]
+    if site == "wanfang":
+        links = [{"query": q, "url": "https://s.wanfangdata.com.cn/paper?q=" + urllib.parse.quote(q)} for q in queries]
+        advanced = "https://s.wanfangdata.com.cn/advanced"
+        hint = "在万方检索后导出 RefWorks / EndNote / NoteExpress / RIS 格式 .txt 交给 cnki-import。"
+    elif site == "vip":
+        links = [{"query": q, "url": "https://qikan.cqvip.com/"} for q in queries]
+        advanced = "https://qikan.cqvip.com/"
+        hint = "维普入口暂不支持拼检索参数，请在维普检索后导出 RefWorks / NoteExpress / RIS 格式 .txt 交给 cnki-import。"
+    else:
+        links = [
+            {
+                "query": query,
+                "url": cnki_search_url(
+                    query, field=args.field, journals_only=args.journals_only
+                ),
+            }
+            for query in queries
+        ]
+        advanced = CNKI_ADVANCED_URL
+        hint = CNKI_EXPORT_HINT
     payload = {
+        "site": site,
         "links": links,
-        "advanced": CNKI_ADVANCED_URL,
-        "hint": CNKI_EXPORT_HINT,
+        "advanced": advanced,
+        "hint": hint,
     }
     if args.open:
         for link in links:
@@ -2279,19 +2554,26 @@ def cmd_cnki_search(args: argparse.Namespace) -> None:
         return
     for link in links:
         print(f"{link['query']} -> {link['url']}")
-    print(f"高级检索: {CNKI_ADVANCED_URL}")
-    print(CNKI_EXPORT_HINT)
+    print(f"高级检索: {advanced}")
+    print(hint)
 
 
 def cmd_cnki_import(args: argparse.Namespace) -> None:
-    text = read_text_file(args.file)
-    fmt, records = cnki_records(text)
+    raw_bytes = Path(args.file).expanduser().read_bytes()
+    try:
+        parsed = parse_export_bytes(raw_bytes, fmt=getattr(args, "format", "auto"))
+    except ValueError as exc:
+        exit_with(str(exc))
+        raise AssertionError("unreachable")
+    fmt = parsed["format"]
+    records = parsed["records"]
     if not records:
-        exit_with("导出文件里没有解析到条目；确认导出格式是否为 RefWorks / EndNote。")
+        exit_with("导出文件里没有解析到条目；确认导出格式是否为 RefWorks / EndNote / NoteExpress / RIS。")
     candidates: list[dict[str, Any]] = []
     skipped = {"duplicate": 0, "in_library": 0}
     seen: set[str] = set()
     api_up = request("/api/", timeout=2).ok
+    lib_idx = library_index() if (api_up and not args.force) else None
     for index, record in enumerate(records):
         candidate = cnki_candidate(record, index)
         if not candidate["title"]:
@@ -2304,7 +2586,7 @@ def cmd_cnki_import(args: argparse.Namespace) -> None:
         if (
             api_up
             and not args.force
-            and library_has_item(candidate["title"], candidate["doi"])
+            and library_has_item(candidate["title"], candidate["doi"], index=lib_idx)
         ):
             skipped["in_library"] += 1
             continue
@@ -2313,21 +2595,24 @@ def cmd_cnki_import(args: argparse.Namespace) -> None:
     selected = candidates[:limit]
     payload = {
         "format": fmt,
+        "encoding": parsed["encoding"],
+        "encoding_confidence": parsed["encoding_confidence"],
+        "warnings": parsed["warnings"],
         "records": len(records),
         "kept": len(selected),
         "skipped": skipped,
         "items": cnki_rows(selected, limit),
     }
     if args.bib:
-        text_out = "\n\n".join(
-            build_bibtex_entry(row, i) for i, row in enumerate(selected)
-        )
+        text_out = build_bibtex_batch(selected)
         write_text_output(text_out + ("\n" if text_out else ""), args.bib)
     if args.dry_run or not selected:
         if args.json:
             dump_json(payload)
             return
-        print(f"{fmt} 导出：{len(records)} 条，可导入 {len(selected)} 条（去重 {skipped['duplicate']}，已在库 {skipped['in_library']}）")
+        for warning in parsed["warnings"]:
+            print(f"[警告] {warning}", file=sys.stderr)
+        print(f"{fmt} 导出（{parsed['encoding']}）：{len(records)} 条，可导入 {len(selected)} 条（去重 {skipped['duplicate']}，已在库 {skipped['in_library']}）")
         for index, row in enumerate(payload["items"], start=1):
             print(f"{index:2}. {row['year']} {row['title'][:80]} | {row['venue']}")
         print("确认后加 --yes 导入。")
@@ -2366,9 +2651,11 @@ def cmd_find(args: argparse.Namespace) -> None:
         end,
         include_preprints=args.include_preprints or args.work_type == "preprint",
         mailto=args.mailto,
+        api_key=getattr(args, "api_key", "") or "",
         sources=sources,
     )
     api_up = request("/api/", timeout=2).ok
+    lib_idx = library_index() if (api_up and not args.include_library) else None
     kept: list[dict[str, Any]] = []
     skipped = {"in_library": 0, "low_score": 0, "not_open_access": 0, "wrong_type": 0}
     for candidate in candidates:
@@ -2382,7 +2669,7 @@ def cmd_find(args: argparse.Namespace) -> None:
             skipped["low_score"] += 1
             continue
         if api_up and not args.include_library and library_has_item(
-            candidate["title"], candidate["doi"]
+            candidate["title"], candidate["doi"], index=lib_idx
         ):
             skipped["in_library"] += 1
             continue
@@ -2392,7 +2679,7 @@ def cmd_find(args: argparse.Namespace) -> None:
     rows = candidate_rows(kept, limit)
 
     if args.bib:
-        text = "\n\n".join(build_bibtex_entry(row, i) for i, row in enumerate(rows))
+        text = build_bibtex_batch(rows)
         path = Path(args.bib).expanduser().resolve()
         write_text_output(text + ("\n" if text else ""), str(path))
     if args.out:
@@ -2475,9 +2762,16 @@ def cmd_frontier(args: argparse.Namespace) -> None:
     if not names:
         exit_with("No watches configured; run: zotero.py frontier add <name> --query <text>")
 
+    if args.do_import:
+        ensure_yes(args, "import frontier results into Zotero")
+
     today = date.today()
     report: dict[str, Any] = {}
     imported_total = 0
+    api_up = request("/api/", timeout=2).ok
+    lib_idx = library_index() if api_up else None
+    state = load_daily_state()
+    seen = state.get("seen", {}) if isinstance(state.get("seen"), dict) else {}
     for name in names:
         watch = watches.get(name)
         if not isinstance(watch, dict):
@@ -2487,28 +2781,27 @@ def cmd_frontier(args: argparse.Namespace) -> None:
         if args.since_last and watch.get("last_run"):
             since = str(watch["last_run"])[:10]
         start = since or (today - timedelta(days=int(watch.get("days") or 30))).isoformat()
+        fetch_errors: list[str] = []
         candidates = gather_candidates(
             [str(q) for q in watch.get("queries") or []],
             start,
             today.isoformat(),
             include_preprints=bool(watch.get("include_preprints")),
             mailto=args.mailto,
+            api_key=getattr(args, "api_key", "") or "",
+            errors=fetch_errors,
         )
-        state = load_daily_state()
-        seen = state.get("seen", {}) if isinstance(state.get("seen"), dict) else {}
-        api_up = request("/api/", timeout=2).ok
         fresh: list[dict[str, Any]] = []
         for candidate in candidates:
             key = candidate.get("dedupe_key") or ""
             if key and key in seen:
                 continue
-            if api_up and library_has_item(candidate["title"], candidate["doi"]):
+            if api_up and library_has_item(candidate["title"], candidate["doi"], index=lib_idx):
                 continue
             fresh.append(candidate)
         fresh = candidate_rows(fresh, int(watch.get("max") or 10))
 
         if args.do_import and fresh:
-            ensure_yes(args, "import frontier results into Zotero")
             import_candidates(fresh)
             imported_total += len(fresh)
 
@@ -2519,12 +2812,23 @@ def cmd_frontier(args: argparse.Namespace) -> None:
         state["seen"] = seen
         save_daily_state(state)
 
+        if fetch_errors and not candidates:
+            report[name] = {
+                "window": {"from": start, "to": today.isoformat()},
+                "found": 0,
+                "results": [],
+                "warning": "OpenAlex request failed; last_run cursor preserved: " + "; ".join(fetch_errors[:3]),
+            }
+            continue
+
         watch["last_run"] = now_iso()
         report[name] = {
             "window": {"from": start, "to": today.isoformat()},
             "found": len(fresh),
             "results": fresh,
         }
+        if fetch_errors:
+            report[name]["warning"] = "; ".join(fetch_errors[:3])
 
     save_frontier(store)
     if args.out:
@@ -2655,8 +2959,9 @@ def cmd_screen(args: argparse.Namespace) -> None:
     text = screen_markdown(rows, "核心论文筛选", note)
     if args.out:
         path = Path(args.out).expanduser().resolve()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        atomic_write_text(path, text)
+    if getattr(args, "docx", None):
+        write_docx(text, args.docx)
     if args.json:
         dump_json(rows)
         return
@@ -2717,7 +3022,12 @@ def cmd_tag(args: argparse.Namespace) -> None:
         if sorted(updated) == sorted(current):
             results.append({"key": key, "tags": updated, "changed": False})
             continue
-        outcome = patch_item(key, {"tags": [{"tag": tag} for tag in updated]}, dry_run=args.dry_run)
+        outcome = patch_item(
+            key,
+            {"tags": [{"tag": tag} for tag in updated]},
+            dry_run=args.dry_run,
+            version=item.get("version"),
+        )
         outcome.update({"tags": updated, "changed": True})
         results.append(outcome)
 
@@ -2752,7 +3062,12 @@ def cmd_collect(args: argparse.Namespace) -> None:
             results.append({"key": key, "added": False})
             continue
         updated = current + ([collection_key] if collection_key else [])
-        outcome = patch_item(key, {"collections": updated}, dry_run=args.dry_run)
+        outcome = patch_item(
+            key,
+            {"collections": updated},
+            dry_run=args.dry_run,
+            version=item.get("version"),
+        )
         outcome["added"] = True
         results.append(outcome)
 
@@ -3052,7 +3367,10 @@ def ensure_collection_path(
 
 
 def apply_collection_plan(
-    groups: list[dict[str, Any]], *, dry_run: bool = False
+    groups: list[dict[str, Any]],
+    *,
+    dry_run: bool = False,
+    records_by_key: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Create the folders, then add each item to the folders it belongs to."""
     index = collection_index() if not dry_run else {}
@@ -3067,9 +3385,15 @@ def apply_collection_plan(
 
     results: list[dict[str, Any]] = []
     for item_key, entry in wanted.items():
-        current_item = item_full(item_key)
-        data = current_item.get("data", current_item)
-        current = list(data.get("collections") or [])
+        cached = (records_by_key or {}).get(item_key)
+        if cached is not None:
+            current = list(cached.get("collections") or [])
+            version = cached.get("version")
+        else:
+            current_item = item_full(item_key)
+            data = current_item.get("data", current_item)
+            current = list(data.get("collections") or [])
+            version = current_item.get("version")
         added = [key for key in dict.fromkeys(entry["keys"]) if key not in current]
         if not added:
             results.append(
@@ -3077,7 +3401,7 @@ def apply_collection_plan(
             )
             continue
         outcome = patch_item(
-            item_key, {"collections": current + added}, dry_run=dry_run
+            item_key, {"collections": current + added}, dry_run=dry_run, version=version
         )
         outcome["changed"] = True
         outcome["collections"] = entry["paths"]
@@ -3163,7 +3487,8 @@ def cmd_classify(args: argparse.Namespace) -> None:
             )
             return
         ensure_yes(args, "create Zotero collections")
-        results = apply_collection_plan(groups, dry_run=args.dry_run)
+        records_by_key = {str(r.get("key") or ""): r for r in records if r.get("key")}
+        results = apply_collection_plan(groups, dry_run=args.dry_run, records_by_key=records_by_key)
         dump_json(
             {
                 "mode": "collections",
@@ -3214,13 +3539,23 @@ def cmd_classify(args: argparse.Namespace) -> None:
     ensure_yes(args, "apply a classification plan")
 
     collection_keys: dict[str, str] = {}
+    records_by_key = {str(r.get("key") or ""): r for r in records if r.get("key")}
     results: list[dict[str, Any]] = []
     for row in changed:
-        item = item_full(str(row["key"]))
-        data = item.get("data", item)
-        current_tags = [entry.get("tag") for entry in data.get("tags") or [] if entry.get("tag")]
+        rec_key = str(row["key"])
+        cached = records_by_key.get(rec_key)
+        if cached is not None:
+            current_tags = list(cached.get("tags") or [])
+            collections = list(cached.get("collections") or [])
+            version = cached.get("version")
+        else:
+            item = item_full(rec_key)
+            data = item.get("data", item)
+            current_tags = [entry.get("tag") for entry in data.get("tags") or [] if entry.get("tag")]
+            collections = list(data.get("collections") or [])
+            version = item.get("version")
         merged_tags = current_tags + [tag for tag in row["addTags"] if tag not in current_tags]
-        collections = list(data.get("collections") or [])
+        orig_collections = list(collections)
         name = row.get("collection")
         if name:
             if name not in collection_keys:
@@ -3237,12 +3572,12 @@ def cmd_classify(args: argparse.Namespace) -> None:
         fields: dict[str, Any] = {}
         if merged_tags != current_tags:
             fields["tags"] = [{"tag": tag} for tag in merged_tags]
-        if collections != list(data.get("collections") or []):
+        if collections != orig_collections:
             fields["collections"] = collections
         if not fields:
             results.append({"key": row["key"], "changed": False})
             continue
-        outcome = patch_item(str(row["key"]), fields, dry_run=args.dry_run)
+        outcome = patch_item(rec_key, fields, dry_run=args.dry_run, version=version)
         outcome["changed"] = True
         results.append(outcome)
 
@@ -3316,13 +3651,15 @@ def duplicate_groups(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def cmd_dupes(args: argparse.Namespace) -> None:
-    records = [record_from_item(item) for item in selected_items(args)]
+    raw_items = selected_items(args)
+    records = [record_from_item(item) for item in raw_items]
+    versions = {str(r.get("key") or ""): r.get("version") for r in records if r.get("key")}
     groups = duplicate_groups(records)
     if args.trash:
         ensure_yes(args, "move duplicate items to the Zotero trash")
         for group in groups:
             for key in group["duplicates"]:
-                patch_item(str(key), {"deleted": 1}, dry_run=args.dry_run)
+                patch_item(str(key), {"deleted": 1}, dry_run=args.dry_run, version=versions.get(str(key)))
     payload = {"items": len(records), "groups": len(groups), "duplicates": groups}
     if args.json:
         dump_json(payload)
@@ -3632,8 +3969,9 @@ def cmd_landscape(args: argparse.Namespace) -> None:
     text = landscape_markdown(payload)
     if args.out:
         path = Path(args.out).expanduser().resolve()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        atomic_write_text(path, text)
+    if getattr(args, "docx", None):
+        write_docx(text, args.docx)
     if args.json:
         dump_json(payload)
         return
@@ -3785,12 +4123,57 @@ def cmd_gaps(args: argparse.Namespace) -> None:
     text = gap_markdown(payload)
     if args.out:
         path = Path(args.out).expanduser().resolve()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        atomic_write_text(path, text)
+    if getattr(args, "docx", None):
+        write_docx(text, args.docx)
     if args.json:
         dump_json(payload)
         return
     print(text, end="")
+
+
+def cmd_verify_citations(args: argparse.Namespace) -> None:
+    draft_path = Path(args.file).expanduser().resolve()
+    if not draft_path.is_file():
+        exit_with(f"Draft file does not exist: {draft_path}")
+    text = read_text_file(draft_path)
+    bib_text: str | None = None
+    if getattr(args, "bib", None):
+        bib_path = Path(args.bib).expanduser().resolve()
+        if not bib_path.is_file():
+            exit_with(f"BibTeX file does not exist: {bib_path}")
+        bib_text = read_text_file(bib_path)
+    zotero_items: list[dict[str, Any]] | None = None
+    if request("/api/", timeout=2).ok:
+        try:
+            zotero_items = fetch_all(f"{LOCAL_USER}/items/top")
+        except SystemExit:
+            zotero_items = None
+    cache_path = skill_config_dir() / "doi-cache.json"
+    report = verify_draft_citations(
+        text,
+        zotero_items=zotero_items,
+        bib_text=bib_text,
+        online=bool(getattr(args, "online", False)),
+        mailto=getattr(args, "mailto", "") or "",
+        cache_path=cache_path,
+    )
+    rendered = verify_markdown(report)
+    if getattr(args, "out", None):
+        atomic_write_text(Path(args.out).expanduser().resolve(), rendered)
+    if args.json:
+        dump_json(report)
+        return
+    print(rendered, end="")
+
+
+def cmd_export_docx(args: argparse.Namespace) -> None:
+    src = Path(args.markdown).expanduser().resolve()
+    if not src.is_file():
+        exit_with(f"Markdown file does not exist: {src}")
+    text = read_text_file(src)
+    out = write_docx(text, args.out)
+    dump_json({"markdown": str(src), "docx": str(out), "bytes": out.stat().st_size})
 
 
 def add_selection_args(
@@ -3802,7 +4185,12 @@ def add_selection_args(
     parser.add_argument("--tag", help="Items carrying this tag")
     parser.add_argument("--collection", help="Collection name or key")
     parser.add_argument("--all", action="store_true", help="Every top-level item")
-    parser.add_argument("--limit", type=int, default=200, help="Maximum items to touch")
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Maximum items to touch (default: 10000 with --all, else 200)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3881,10 +4269,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sync_bib.set_defaults(func=cmd_sync_bib)
 
-    citations = subcommands.add_parser("citations", help="Render formatted citations")
-    citations.add_argument("--style", default="apa")
+    citations = subcommands.add_parser(
+        "citations", help="Render formatted citations (supports Zotero styles or built-in gbt7714)"
+    )
+    add_selection_args(citations)
+    citations.add_argument("--style", default="apa", help="Citation style (e.g. apa, ieee, gbt7714)")
+    citations.add_argument("--out", help="Write rendered citations to this file")
     add_json_flag(citations)
     citations.set_defaults(func=cmd_citations)
+
+    verify_cit = subcommands.add_parser(
+        "verify-citations",
+        help="Verify draft numbered/citekey citations, Zotero consistency, and optional Crossref DOIs",
+    )
+    verify_cit.add_argument("--file", required=True, help="Draft Markdown or LaTeX file")
+    verify_cit.add_argument("--bib", help="Optional .bib file to validate citekeys against")
+    verify_cit.add_argument("--online", action="store_true", help="Verify DOIs against Crossref")
+    verify_cit.add_argument("--mailto", default="", help="Contact email for Crossref User-Agent")
+    verify_cit.add_argument("--out", help="Write Markdown verification report to this file")
+    add_json_flag(verify_cit)
+    verify_cit.set_defaults(func=cmd_verify_citations)
+
+    export_docx_cmd = subcommands.add_parser(
+        "export-docx", help="Convert a Markdown report/note to a validated OOXML .docx file"
+    )
+    export_docx_cmd.add_argument("--markdown", required=True, help="Input Markdown file")
+    export_docx_cmd.add_argument("--out", required=True, help="Output .docx path")
+    export_docx_cmd.set_defaults(func=cmd_export_docx)
 
     children = subcommands.add_parser("children", help="List child notes/attachments for an item")
     children.add_argument("item_key")
@@ -3965,6 +4376,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--topics", help='Research topics separated by ";" e.g. "transformer;large language model"'
     )
     daily_config.add_argument("--mailto", help="Contact email for the OpenAlex polite pool")
+    daily_config.add_argument("--openalex-key", help="OpenAlex API key (stored in config.json)")
     preprints = daily_config.add_mutually_exclusive_group()
     preprints.add_argument("--include-preprints", action="store_true")
     preprints.add_argument("--exclude-preprints", action="store_true")
@@ -3999,7 +4411,7 @@ def build_parser() -> argparse.ArgumentParser:
     find_cmd.add_argument("--days", type=int, help="Look back N days instead of --from")
     find_cmd.add_argument("--limit", type=int, default=20, help="Rows to keep (1-100)")
     find_cmd.add_argument("--min-score", type=float, default=0.0)
-    find_cmd.add_argument("--oa", action="store_true", help="Only open-access works")
+    find_cmd.add_argument("--oa", "--oa-only", dest="oa", action="store_true", help="Only open-access works")
     find_cmd.add_argument(
         "--type", dest="work_type", choices=["article", "review", "preprint"]
     )
@@ -4008,6 +4420,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-library", action="store_true", help="Keep works already in Zotero"
     )
     find_cmd.add_argument("--mailto", default="", help="Contact email for the OpenAlex pool")
+    find_cmd.add_argument("--api-key", default="", help="OpenAlex API key (or set OPENALEX_API_KEY)")
     find_cmd.add_argument("--bib", help="Write results as BibTeX to this file")
     find_cmd.add_argument("--out", help="Write the JSON result list to this file")
     find_cmd.add_argument(
@@ -4032,15 +4445,27 @@ def build_parser() -> argparse.ArgumentParser:
     cnki_search.add_argument(
         "--all-sources", dest="journals_only", action="store_false", help="Search every CNKI database"
     )
+    cnki_search.add_argument(
+        "--site",
+        choices=["cnki", "wanfang", "vip"],
+        default="cnki",
+        help="Target Chinese literature platform (default: cnki)",
+    )
     cnki_search.add_argument("--open", action="store_true", help="Open the links in the default browser")
     add_json_flag(cnki_search)
     cnki_search.set_defaults(func=cmd_cnki_search)
 
     cnki_import = subcommands.add_parser(
         "cnki-import",
-        help="Import a CNKI export file (RefWorks / EndNote / NoteExpress) into Zotero",
+        help="Import a CNKI/Wanfang/VIP export file (RefWorks / EndNote / NoteExpress / RIS) into Zotero",
     )
-    cnki_import.add_argument("--file", required=True, help="Exported .txt from CNKI")
+    cnki_import.add_argument("--file", required=True, help="Exported .txt/.ris from CNKI/Wanfang/VIP")
+    cnki_import.add_argument(
+        "--format",
+        choices=["auto", "refworks", "endnote", "noteexpress", "ris"],
+        default="auto",
+        help="Export dialect (default: auto)",
+    )
     cnki_import.add_argument("--limit", type=int, default=200, help="Import at most N records")
     cnki_import.add_argument("--force", action="store_true", help="Keep records already in the library")
     cnki_import.add_argument("--dry-run", action="store_true", help="Preview without writing")
@@ -4064,6 +4489,7 @@ def build_parser() -> argparse.ArgumentParser:
     frontier.add_argument("--import", dest="do_import", action="store_true")
     frontier.add_argument("--yes", action="store_true")
     frontier.add_argument("--mailto", default="")
+    frontier.add_argument("--api-key", default="", help="OpenAlex API key (or set OPENALEX_API_KEY)")
     frontier.add_argument("--out", help="Write the JSON report to this file")
     add_json_flag(frontier)
     frontier.set_defaults(func=cmd_frontier)
@@ -4082,6 +4508,7 @@ def build_parser() -> argparse.ArgumentParser:
     screen.add_argument("--min-score", type=float, default=0.0)
     screen.add_argument("--limit", type=int, default=200, help="Items scanned in library mode")
     screen.add_argument("--out", help="Write a Markdown shortlist to this file")
+    screen.add_argument("--docx", help="Also export the shortlist as a .docx file")
     add_json_flag(screen)
     screen.set_defaults(func=cmd_screen)
 
@@ -4170,6 +4597,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_selection_args(landscape)
     landscape.add_argument("--out", help="Write the Markdown report to this file")
+    landscape.add_argument("--docx", help="Also export the landscape report as a .docx file")
     add_json_flag(landscape)
     landscape.set_defaults(func=cmd_landscape)
 
@@ -4179,6 +4607,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_selection_args(gaps)
     gaps.add_argument("--min-freq", type=int, default=2, help="Minimum term frequency to consider")
     gaps.add_argument("--out", help="Write the Markdown report to this file")
+    gaps.add_argument("--docx", help="Also export the gap report as a .docx file")
     add_json_flag(gaps)
     gaps.set_defaults(func=cmd_gaps)
 

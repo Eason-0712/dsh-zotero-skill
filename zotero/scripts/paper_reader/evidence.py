@@ -46,16 +46,23 @@ def verify(record):
     check(record["papers"])
 
 
-def reference(ref, papers, allowed=None):
+def reference(ref, papers, allowed=None, _cache=None):
     if not isinstance(ref, dict) or ref.get("job_id") not in papers:
         raise ValueError("Unknown paper in evidence reference")
-    directory, manifest = jobs.load(ref["job_id"])
-    document = s.read(manifest["document"])
-    block = next((b for b in document["blocks"] if b["id"] == ref.get("block_id")), None)
+    job_id = ref["job_id"]
+    if _cache is not None and job_id in _cache:
+        manifest, blocks_by_id = _cache[job_id]
+    else:
+        _, manifest = jobs.load(job_id)
+        document = s.read(manifest["document"])
+        blocks_by_id = {b["id"]: b for b in document["blocks"]}
+        if _cache is not None:
+            _cache[job_id] = (manifest, blocks_by_id)
+    block = blocks_by_id.get(ref.get("block_id"))
     quote = ref.get("quote")
-    if block is None or not isinstance(quote, str) or len(pdf.norm(quote)) < 12 or pdf.norm(quote) not in pdf.norm(block["text"]):
+    if block is None or not isinstance(quote, str) or len(pdf.norm(quote)) < 12 or not pdf.quote_in_block(block, quote):
         raise ValueError("Quote does not resolve to the selected paper and block")
-    if allowed is not None and pdf.norm(quote) not in pdf.norm(allowed.get((ref["job_id"], ref["block_id"]), "")):
+    if allowed is not None and not pdf.quote_in_text(allowed.get((job_id, ref["block_id"]), ""), quote):
         raise ValueError("Answer cites text outside the retrieved context")
     return {"page": block["page"], "url": jobs.source_link(manifest, block["page"]), "title": manifest["title"]}
 
@@ -116,6 +123,7 @@ def retrieve(papers, query, profile, limit=8):
         rows = [(key, block) for _, key, block in sorted(scored, reverse=True)[:limit]]
         mode = "stdlib_lexical_fallback"
     # Existing Chinese explanations may point to a passage missed by English keywords.
+    claim_hits = []
     for paper in papers:
         directory, _ = jobs.load(paper["job_id"])
         _, claims, _ = jobs.aggregate(directory)
@@ -123,10 +131,18 @@ def retrieve(papers, query, profile, limit=8):
             if set(terms) & set(tokens(claim["statement"])):
                 for ref in claim["evidence"]:
                     pair = (paper["job_id"], ref["block_id"])
-                    if pair not in rows:
-                        rows.append(pair)
+                    if pair not in claim_hits:
+                        claim_hits.append(pair)
+    reserved = min(len(claim_hits), max(2, limit // 2)) if claim_hits else 0
+    combined = list(claim_hits[:reserved])
+    for pair in rows:
+        if pair not in combined:
+            combined.append(pair)
+    for pair in claim_hits[reserved:]:
+        if pair not in combined:
+            combined.append(pair)
     blocks = {(key, b["id"]): b for key, doc in documents.items() for b in doc["blocks"]}
-    return [(key, blocks[key, block]) for key, block in rows[:limit]], mode
+    return [(key, blocks[key, block]) for key, block in combined[:limit] if (key, block) in blocks], mode
 
 
 def prepare_question(job_ids, question, output, *, query=None, profile_name="", max_chars=10000):
@@ -159,7 +175,7 @@ def prepare_question(job_ids, question, output, *, query=None, profile_name="", 
             "retrieval": mode, "next_step": "Use the current host model; answer with source quotes or state insufficient evidence"}
 
 
-def answer(context, result, output):
+def answer(context, result, output, *, docx=False):
     verify(context)
     if not isinstance(result, dict) or result.get("fingerprint") != context["fingerprint"]:
         raise ValueError("Answer does not match its question context")
@@ -180,12 +196,19 @@ def answer(context, result, output):
     allowed = {(p["job_id"], p["block_id"]): p["text"] for p in context["passages"]}
     label = {"answered": "已找到原文依据", "insufficient_evidence": "证据不足", "conflicting_evidence": "存在冲突证据"}[status]
     lines = ["# " + md(context["question"]), "", "证据状态：" + label, "", md(text), "", "## 原文依据", ""]
+    ref_cache = {}
     for ref in refs:
-        found = reference(ref, papers, allowed)
+        found = reference(ref, papers, allowed, _cache=ref_cache)
         lines += ["> " + md(ref["quote"]), "", f"[{md(found['title'])} · 第 {found['page']} 页]({found['url']})", ""]
     lines += ["## 范围与局限", ""] + ["- " + md(item) for item in limitations]
-    write_new(output, "\n".join(lines) + "\n")
-    return {"markdown": str(Path(output).resolve()), "status": status, "source_quotes": len(refs)}
+    md_text = "\n".join(lines) + "\n"
+    write_new(output, md_text)
+    payload = {"markdown": str(Path(output).resolve()), "status": status, "source_quotes": len(refs)}
+    if docx:
+        from scholar_tools.docx_writer import write_docx
+        docx_path = write_docx(md_text, Path(output).expanduser().resolve().with_suffix(".docx"))
+        payload["docx"] = str(docx_path)
+    return payload
 
 
 def md(value):

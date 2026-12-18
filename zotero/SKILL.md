@@ -1,6 +1,6 @@
 ---
 name: zotero
-description: 面向不同研究领域的 Zotero 技能：原文定位问答、全文翻译与精读、原生高亮和中文批注、双语 PDF/逐段 Markdown、论文证据对比表、综述与引用追踪；支持 OpenAlex / Crossref / 知网导出文件三种文献来源，术语和数字复核、可追溯纠错，另有归集分类、BibTeX 和草稿引用。用户提到 Zotero、解释论文、翻译、精读、标注、文献比较、综述、中文文献或知网时使用。
+description: 面向不同研究领域的 Zotero 技能：原文定位问答、全文翻译与精读、原生高亮和中文批注、双语 PDF/逐段 Markdown/Word（.docx）、论文证据对比表、综述与引用追踪；支持 OpenAlex / Crossref / 知网万方维普导出文件三种文献来源，GB/T 7714-2015 引文格式化与草稿 DOI 核验、术语和数字复核、可追溯纠错，另有归集分类、BibTeX 和草稿引用。用户提到 Zotero、解释论文、翻译、精读、标注、文献比较、综述、中文文献、知网或引用核验时使用。
 ---
 
 # Zotero · DeepSeek Harness
@@ -52,22 +52,22 @@ description: 面向不同研究领域的 Zotero 技能：原文定位问答、�
 ```
 
 - 分数是启发式排序信号（期刊 2 年平均被引 + 引用速度 + 相关度 + 新鲜度），不是 JCR 影响因子。
-- `--json` 输出可交给 `screen` 或 `import`；`--oa-only` 只留开放获取。
+- `--oa` / `--oa-only` 只留开放获取；OpenAlex 支持 `--api-key` 或环境变量 `OPENALEX_API_KEY`（也可在 `daily-config --openalex-key` 保存）。
 - `--source crossref` 换用 Crossref 元数据（覆盖中文期刊与其他带 DOI 的刊物）；Crossref 没有期刊指标与相关度分，排序只靠引用数与新鲜度，所以与 OpenAlex 的分数不能直接横比。
 
-### 1b. 中文文献：知网 `cnki-search` / `cnki-import`
+### 1b. 中文文献：知网 / 万方 / 维普 `cnki-search` / `cnki-import`
 
-知网（CNKI）**没有公开检索 API**，本技能也不抓取它（会触发反爬且违反条款）。做法是：生成检索链接给用户，由用户导出官方的 RefWorks / EndNote 文件，再由技能解析入库。
+知网/万方/维普**没有公开检索 API**，本技能也不抓取它们（会触发反爬且违反条款）。做法是：生成检索入口给用户，由用户导出官方的 RefWorks / EndNote / NoteExpress / RIS 文件（UTF-8 与 Windows 中文导出的 GB18030/GBK 均可直接解析），再由技能入库。
 
 ```text
 <python> "<skill-dir>/scripts/zotero.py" cnki-search "运动想象 脑电解码" --json
-<python> "<skill-dir>/scripts/zotero.py" cnki-search "遮挡 抓取检测" --field 篇名 --open
+<python> "<skill-dir>/scripts/zotero.py" cnki-search "遮挡 抓取检测" --site wanfang --open
 <python> "<skill-dir>/scripts/zotero.py" cnki-import --file 知网导出.txt --dry-run
-<python> "<skill-dir>/scripts/zotero.py" cnki-import --file 知网导出.txt --yes
+<python> "<skill-dir>/scripts/zotero.py" cnki-import --file 万方导出.ris --format ris --yes
 ```
 
-- `cnki-search` 默认只打印链接（`--open` 才打开浏览器）；`--field` 支持 主题 / 篇名 / 关键词 / 摘要 / 作者 / 全文。
-- `cnki-import` 自动识别 RefWorks 与 EndNote/NoteExpress 两种标签格式，按 DOI 与标题去重，已在库的默认跳过（`--force` 覆盖）。
+- `cnki-search` 默认只打印链接（`--open` 才打开浏览器）；`--site` 支持 `cnki` / `wanfang` / `vip`；知网下 `--field` 支持 主题 / 篇名 / 关键词 / 摘要 / 作者 / 全文。
+- `cnki-import` 自动识别 RefWorks、EndNote/NoteExpress 与 RIS 格式，自动兼容 UTF-8 / UTF-16 / GB18030 编码，按 DOI 与标题去重，已在库的默认跳过（`--force` 覆盖）。
 - 中文条目会写入 `volume`、`number`、`pages`、`language = {zh}` 与 `keywords`，BibTeX key 用 `cn` 前缀保证 ASCII 可编译。
 - 需要 DOI 与引用量时用 `find --source crossref`；中文期刊的知网被引数没有公开接口，不在技能范围内。
 
@@ -153,7 +153,7 @@ description: 面向不同研究领域的 Zotero 技能：原文定位问答、�
 <python> "<skill-dir>/scripts/zotero.py" classify --all --by-venue --apply --yes
 ```
 
-- 默认生成 `auto:method:*`、`auto:dataset:*`；`--tag-prefix` 可改前缀。
+- `~/.zotero-skill/taxonomy.json` 可放自定义方法/数据集词表（`{"methods": {"rag": ["rag", "检索增强"]}, "datasets": {...}}`），条目标签 `method:*` / `dataset:*` 也会自动纳入统计与分组。
 - 写入前务必先跑一次不带 `--apply` 的版本给用户看。
 
 ### 7. 提炼脉络 `landscape`
@@ -186,15 +186,18 @@ description: 面向不同研究领域的 Zotero 技能：原文定位问答、�
 <python> "<skill-dir>/scripts/zotero.py" daily-schedule --time 08:00
 ```
 
-每次最多 30 篇，同刊默认最多 3 篇。配置与状态在 `~/.zotero-skill/`，可用 `ZOTERO_SKILL_CONFIG_DIR` 改位置。定时任务用 Windows 任务计划程序，只在用户登录时运行。
+每次最多 30 篇，同刊默认最多 3 篇。配置与状态在 `~/.zotero-skill/`，可用 `ZOTERO_SKILL_CONFIG_DIR` 改位置。定时任务支持 Windows 任务计划程序、macOS LaunchAgents 与 Linux crontab。
 
-## 引用与导出
+## 引用、核验与导出
 
 ```text
 <python> "<skill-dir>/scripts/zotero.py" search "transformer" --with-bibtex-keys --json
+<python> "<skill-dir>/scripts/zotero.py" citations --tag "project:MI-EEG" --style gbt7714
 <python> "<skill-dir>/scripts/zotero.py" export-bibtex --item-key PXW99EKT --out references.bib
 <python> "<skill-dir>/scripts/zotero.py" sync-bib --out references.bib
 <python> "<skill-dir>/scripts/zotero.py" cite --item-key PXW99EKT --tex paper.tex --bib references.bib --marker "<cite:transformer>"
+<python> "<skill-dir>/scripts/zotero.py" verify-citations --file draft.md --bib references.bib --online
+<python> "<skill-dir>/scripts/zotero.py" export-docx --markdown report.md --out report.docx
 ```
 
 - 插入引用前先读草稿，按具体论断匹配文献；`cite --query` 命中多条时会拒绝，请先选定 `--item-key`。
